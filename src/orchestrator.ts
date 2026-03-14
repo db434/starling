@@ -987,19 +987,19 @@ function handleWorkerFailure(
     updateTaskStatus(db, task.id, "in_progress");
   }
 
-  if (attempt >= task.max_attempts) {
+  if (attempt >= updatedTask.max_attempts) {
     // Graceful degradation (spec §6.5): skip nice_to_have tasks instead of failing
-    if (task.priority === "nice_to_have") {
-      log("warn", `Task "${task.title}" exhausted retries — skipping (priority: nice_to_have)`);
+    if (updatedTask.priority === "nice_to_have") {
+      log("warn", `Task "${updatedTask.title}" exhausted retries — skipping (priority: nice_to_have)`);
       updateTaskStatus(db, task.id, "failed");
       updateTaskStatus(db, task.id, "pending");
       updateTaskStatus(db, task.id, "skipped");
       updateTaskMetrics(db, task.id, {
-        error_summary: `Skipped after ${task.max_attempts} attempts (nice_to_have). Last error: ${errorDetails.slice(0, 400)}`,
+        error_summary: `Skipped after ${updatedTask.max_attempts} attempts (nice_to_have). Last error: ${errorDetails.slice(0, 400)}`,
       });
       return;
     }
-    log("error", `Task ${task.id} exhausted all ${task.max_attempts} attempts — marking as failed`);
+    log("error", `Task ${task.id} exhausted all ${updatedTask.max_attempts} attempts — marking as failed`);
     updateTaskStatus(db, task.id, "failed");
     updateTaskMetrics(db, task.id, {
       error_summary: `Retries exhausted. Last error: ${errorDetails.slice(0, 500)}`,
@@ -1020,6 +1020,6 @@ function handleWorkerFailure(
   // Immediately promote back to ready since dependencies are still satisfied
   updateTaskStatus(db, task.id, "ready");
 
-  log("info", `Task ${task.id} failed (attempt ${attempt}/${task.max_attempts}), requeueing with escalation level ${attempt}`);
+  log("info", `Task ${task.id} failed (attempt ${attempt}/${updatedTask.max_attempts}), requeueing with escalation level ${attempt}`);
 }
 

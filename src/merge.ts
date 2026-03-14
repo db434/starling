@@ -83,20 +83,24 @@ async function rebaseOnMain(
   abortOnFailure: boolean = true,
 ): Promise<{ ok: true } | { ok: false; details: string }> {
   try {
-    // Fetch latest main
+    // Fetch latest main and determine the rebase target.
+    // Prefer origin/mainBranch (freshly fetched) over the local branch,
+    // which may be stale if other merges advanced main since this worktree was created.
+    let rebaseTarget = mainBranch;
     try {
       await execFileAsync("git", ["fetch", "origin", mainBranch], {
         cwd: repoPath,
         timeout: 30000,
       });
+      rebaseTarget = `origin/${mainBranch}`;
     } catch {
-      // May not have a remote — that's fine for local-only repos
+      // May not have a remote — fall back to local main branch
     }
 
     // Rebase in the worktree
     await execFileAsync(
       "git",
-      ["rebase", mainBranch],
+      ["rebase", rebaseTarget],
       { cwd: worktreePath, timeout: 60000 },
     );
     return { ok: true };
