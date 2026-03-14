@@ -1,0 +1,92 @@
+export { openDatabase, openMemoryDatabase, runMigrations } from "./db/schema.js";
+export {
+  createTask,
+  getTask,
+  updateTaskStatus,
+  incrementAttempt,
+  updateTaskMetrics,
+  getReadyTasks,
+  promotePendingToReady,
+  getTaskChildren,
+  getTaskProgress,
+  addTaskLog,
+  getTaskDepth,
+  hasIncompleteTasksWithNoneReady,
+} from "./tasks.js";
+export {
+  insertDependency,
+  removeDependency,
+  getDependencies,
+  getDependents,
+  checkHierarchyDepth,
+} from "./dependencies.js";
+export {
+  getNextStates,
+  isValidTransition,
+  isTerminal,
+  isActive,
+} from "./task-states.js";
+export type { TaskStatus, TaskPriority } from "./task-states.js";
+export type {
+  Task,
+  CreateTaskInput,
+  TaskLog,
+  TaskProgress,
+} from "./types.js";
+export {
+  buildTaskContext,
+  detectTechStack,
+  detectVerificationCommands,
+} from "./context-builder.js";
+export type { TaskContext, VerificationCommand } from "./context-builder.js";
+export {
+  runVerification,
+  formatVerificationFeedback,
+} from "./verification.js";
+export type { StepResult, VerificationResult } from "./verification.js";
+export {
+  spawnWorker,
+  buildWorkerPrompt,
+  WORKER_OUTPUT_SCHEMA,
+} from "./worker.js";
+export type {
+  WorkerOutput,
+  WorkerResult,
+  WorkerConfig,
+} from "./worker.js";
+export {
+  createWorktree,
+  removeWorktree,
+  listWorktrees,
+  cleanupOrphanedWorktrees,
+  taskBranchName,
+} from "./worktree.js";
+export type { WorktreeInfo } from "./worktree.js";
+export {
+  acquireMergeLock,
+  processMerge,
+} from "./merge.js";
+export type { MergeOutcome } from "./merge.js";
+export { recoverStalledTasks } from "./recovery.js";
+export type { RecoveryResult } from "./recovery.js";
+export {
+  trackWorker,
+  activeWorkerCount,
+  waitForActiveWorkers,
+  gracefulShutdown,
+  installShutdownHandlers,
+} from "./shutdown.js";
+export {
+  spawnReviewer,
+  buildReviewPrompt,
+  formatReviewFeedback,
+  REVIEW_OUTPUT_SCHEMA,
+} from "./review.js";
+export type {
+  ReviewOutput,
+  ReviewResult,
+  ReviewConfig,
+  ReviewIssue,
+} from "./review.js";
+export { runOrchestrator } from "./orchestrator.js";
+export type { OrchestratorConfig, OrchestratorCallbacks } from "./orchestrator.js";

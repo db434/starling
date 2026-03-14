@@ -1,0 +1,550 @@
+/**
+ * Main orchestrator loop.
+ *
+ * Pulls ready tasks → spawns workers → verifies → reviews → merges → repeats.
+ */
+import { execFile } from "child_process";
+import { promisify } from "util";
+import Database from "better-sqlite3";
+
+const execFileAsync = promisify(execFile);
+import {
+  getTask,
+  getReadyTasks,
+  promotePendingToReady,
+  updateTaskStatus,
+  updateTaskMetrics,
+  incrementAttempt,
+  addTaskLog,
+  getTaskProgress,
+  hasIncompleteTasksWithNoneReady,
+} from "./tasks.js";
+import { buildTaskContext } from "./context-builder.js";
+import { runVerification, formatVerificationFeedback } from "./verification.js";
+import { detectVerificationCommands } from "./context-builder.js";
+import { spawnWorker } from "./worker.js";
+import {
+  createWorktree,
+  removeWorktree,
+  taskBranchName,
+} from "./worktree.js";
+import { spawnReviewer, formatReviewFeedback } from "./review.js";
+import { acquireMergeLock, processMerge } from "./merge.js";
+import { recoverStalledTasks } from "./recovery.js";
+import { trackWorker, installShutdownHandlers } from "./shutdown.js";
+import type { Task } from "./types.js";
+import type { WorkerConfig } from "./worker.js";
+import type { ReviewConfig } from "./review.js";
+
+export interface OrchestratorConfig {
+  /** Path to the target repository. */
+  repoPath: string;
+  /** Path to the SQLite database. */
+  dbPath: string;
+  /** Worker model. Default: claude-sonnet-4-6. */
+  model?: string;
+  /** Max budget per worker in USD. Default: 5.0. */
+  maxBudgetPerTask?: number;
+  /** Max turns per worker. Default: 100. */
+  maxTurnsPerTask?: number;
+  /** Max number of orchestrator loop iterations before rotating. Default: 50. */
+  maxIterations?: number;
+  /** Whether to run crash recovery on startup. Default: true. */
+  runRecovery?: boolean;
+  /** Whether to enforce scope constraints. Default: true. */
+  enforceScope?: boolean;
+  /** Whether to run LLM review before merge. Default: true. */
+  runReview?: boolean;
+  /** Model for review subagent. Default: same as worker model. */
+  reviewModel?: string;
+}
+
+const DEFAULT_CONFIG = {
+  model: "claude-sonnet-4-6",
+  maxBudgetPerTask: 5.0,
+  maxTurnsPerTask: 100,
+  maxIterations: 50,
+  runRecovery: true,
+  enforceScope: true,
+  runReview: true,
+  reviewModel: "",
+};
+
+export type LogLevel = "info" | "warn" | "error";
+
+export interface OrchestratorCallbacks {
+  onLog?: (level: LogLevel, message: string) => void;
+  onTaskStart?: (task: Task) => void;
+  onTaskComplete?: (task: Task) => void;
+  onTaskFail?: (task: Task, reason: string) => void;
+  onProgress?: (progress: ReturnType<typeof getTaskProgress>) => void;
+}
+
+function defaultLog(level: LogLevel, message: string): void {
+  const prefix = level === "error" ? "ERROR" : level === "warn" ? "WARN" : "INFO";
+  console.log(`[conductor] [${prefix}] ${message}`);
+}
+
+/** Detect rate limit errors from SDK/worker output. */
+function isRateLimitError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return lower.includes("hit your limit") ||
+    lower.includes("rate_limit") ||
+    lower.includes("rate limit");
+}
+
+function formatDurationShort(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const s = Math.floor(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60}s`;
+}
+
+/** Get the diff between the worktree branch and main. */
+async function getDiff(worktreePath: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("git", ["diff", "main...HEAD"], {
+      cwd: worktreePath,
+      maxBuffer: 10 * 1024 * 1024, // 10MB
+    });
+    return stdout;
+  } catch {
+    // Fallback: diff against HEAD~1 if main doesn't exist
+    try {
+      const { stdout } = await execFileAsync("git", ["diff", "HEAD~1..HEAD"], {
+        cwd: worktreePath,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      return stdout;
+    } catch {
+      return "";
+    }
+  }
+}
+
+/**
+ * Run the main orchestrator loop.
+ *
+ * Returns when all tasks are complete, no more ready tasks exist, or
+ * maxIterations is reached.
+ */
+export async function runOrchestrator(
+  db: Database.Database,
+  config: OrchestratorConfig,
+  callbacks?: OrchestratorCallbacks,
+): Promise<void> {
+  const cfg = { ...DEFAULT_CONFIG, ...config };
+  const log = callbacks?.onLog ?? defaultLog;
+
+  // Install graceful shutdown handlers
+  installShutdownHandlers(db);
+
+  // 1. Crash recovery
+  if (cfg.runRecovery) {
+    log("info", "Running crash recovery...");
+    const recovery = await recoverStalledTasks(db, cfg.repoPath);
+    if (recovery.recovered > 0 || recovery.failed > 0) {
+      log("info", `Recovery: ${recovery.recovered} recovered, ${recovery.failed} failed, ${recovery.cleaned_worktrees} worktrees cleaned`);
+    }
+  }
+
+  // 2. Baseline verification — ensure main is clean before starting
+  log("info", "Running baseline verification on main...");
+  const baselineCommands = detectVerificationCommands(cfg.repoPath);
+  if (baselineCommands.length > 0) {
+    const baseline = await runVerification(baselineCommands, cfg.repoPath, { timeoutMs: 120_000 });
+    if (!baseline.passed) {
+      const feedback = formatVerificationFeedback(baseline);
+      log("error", `Baseline verification failed — main is broken:\n${feedback.slice(0, 500)}`);
+      log("error", "Fix the baseline before running the orchestrator.");
+      return;
+    }
+    log("info", `Baseline OK (${formatDurationShort(baseline.duration_ms)})`);
+  } else {
+    log("info", "No verification commands detected — skipping baseline check");
+  }
+
+  // 3. Promote pending tasks with satisfied dependencies to ready
+  const promoted = promotePendingToReady(db);
+  if (promoted > 0) {
+    log("info", `Promoted ${promoted} pending task(s) to ready`);
+  }
+
+  let iterations = 0;
+
+  // 4. Main loop
+  while (iterations < cfg.maxIterations) {
+    iterations++;
+
+    // Get next ready task
+    const readyTasks = getReadyTasks(db);
+    if (readyTasks.length === 0) {
+      // Check for deadlock
+      if (hasIncompleteTasksWithNoneReady(db)) {
+        log("error", "Deadlock detected: incomplete tasks exist but none are ready");
+        break;
+      }
+
+      // Check if all tasks are done
+      const progress = getTaskProgress(db);
+      callbacks?.onProgress?.(progress);
+      if (progress.total === progress.done + progress.skipped) {
+        log("info", "All tasks completed!");
+        break;
+      }
+
+      // May have in-flight tasks (in_progress, in_review, etc.)
+      log("info", "No ready tasks — waiting for in-flight tasks to complete");
+      break;
+    }
+
+    const task = readyTasks[0];
+    log("info", `Processing task: ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
+    callbacks?.onTaskStart?.(task);
+
+    // Process the task
+    try {
+      await processTask(db, task, cfg, log);
+    } catch (err: any) {
+      const msg = err.message ?? String(err);
+
+      // Detect rate limits — stop the orchestrator instead of burning retries
+      if (isRateLimitError(msg)) {
+        log("error", `Rate limited: ${msg}`);
+        log("error", "Stopping orchestrator — retry after rate limit resets.");
+        // Revert task to ready so it can be picked up on the next run
+        updateTaskStatus(db, task.id, "ready");
+        callbacks?.onTaskFail?.(task, msg);
+        break;
+      }
+
+      log("error", `Unexpected error processing task ${task.id}: ${msg}`);
+      updateTaskStatus(db, task.id, "failed");
+      updateTaskMetrics(db, task.id, {
+        error_summary: `Unexpected: ${msg}`,
+      });
+      callbacks?.onTaskFail?.(task, msg);
+    }
+
+    // Promote any newly eligible tasks
+    promotePendingToReady(db);
+
+    // Report progress
+    const progress = getTaskProgress(db);
+    callbacks?.onProgress?.(progress);
+    log("info", `Progress: ${progress.done}/${progress.total} done, ${progress.failed} failed, ${progress.pending} pending`);
+  }
+
+  if (iterations >= cfg.maxIterations) {
+    log("warn", `Reached max iterations (${cfg.maxIterations}). Orchestrator should be rotated for fresh context.`);
+  }
+}
+
+/** Process a single task through the full lifecycle. */
+async function processTask(
+  db: Database.Database,
+  task: Task,
+  cfg: ReturnType<typeof Object.assign<typeof DEFAULT_CONFIG, OrchestratorConfig>>,
+  log: (level: LogLevel, message: string) => void,
+): Promise<void> {
+  // Transition: ready -> in_progress
+  updateTaskStatus(db, task.id, "in_progress");
+  incrementAttempt(db, task.id);
+
+  // Create worktree
+  const branchName = taskBranchName(task.id, task.title);
+  let worktree;
+  try {
+    worktree = await createWorktree(cfg.repoPath, task.id, branchName);
+  } catch (err: any) {
+    log("error", `Failed to create worktree for task ${task.id}: ${err.message}`);
+    updateTaskStatus(db, task.id, "failed");
+    updateTaskMetrics(db, task.id, {
+      error_summary: `Worktree creation failed: ${err.message}`,
+    });
+    return;
+  }
+
+  updateTaskMetrics(db, task.id, {
+    worktree_path: worktree.path,
+    branch_name: branchName,
+  });
+
+  // Build context and spawn worker
+  const priorFeedback = task.error_summary; // from previous attempt
+  const taskContext = buildTaskContext(task, cfg.repoPath, priorFeedback);
+
+  const workerConfig: WorkerConfig = {
+    cwd: worktree.path,
+    model: cfg.model,
+    maxBudgetUsd: cfg.maxBudgetPerTask,
+    maxTurns: cfg.maxTurnsPerTask,
+    enforceScope: cfg.enforceScope,
+    ephemeral: true,
+  };
+
+  log("info", `Spawning worker in ${worktree.path}`);
+  const startTime = Date.now();
+
+  const workerPromise = spawnWorker(taskContext, workerConfig);
+  trackWorker(workerPromise);
+  const result = await workerPromise;
+
+  const duration = Date.now() - startTime;
+  updateTaskMetrics(db, task.id, {
+    cost_usd: result.cost_usd,
+    duration_ms: duration,
+    tokens_used: 0, // TODO: extract from result.usage when available
+    assignee_agent_id: result.session_id,
+  });
+
+  addTaskLog(db, {
+    task_id: task.id,
+    stage: "implement",
+    attempt: task.attempt_count + 1,
+    exit_code: result.success ? 0 : 1,
+    verdict: result.output?.status ?? (result.success ? "completed" : "failed"),
+    feedback: result.output?.error_message ?? result.error_subtype ?? null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_usd: result.cost_usd,
+    duration_ms: duration,
+  });
+
+  if (!result.success) {
+    const errorDetail = result.raw_result ?? result.error_subtype ?? "unknown";
+    // Check for rate limit before burning retries
+    if (isRateLimitError(errorDetail)) {
+      throw new Error(errorDetail);
+    }
+    log("warn", `Worker failed: ${errorDetail}`);
+    handleWorkerFailure(db, task, errorDetail, log);
+    return;
+  }
+
+  // Check for blocked status from worker
+  if (result.output?.status === "blocked") {
+    log("warn", `Worker reports blocked: ${result.output.blocked_reason}`);
+    updateTaskStatus(db, task.id, "blocked");
+    updateTaskMetrics(db, task.id, {
+      error_summary: result.output.blocked_reason ?? "Spec issue",
+    });
+    return;
+  }
+
+  if (result.output?.status === "failed") {
+    log("warn", `Worker reports failure: ${result.output.error_message}`);
+    handleWorkerFailure(db, task, result.output.error_message ?? "Worker reported failure", log);
+    return;
+  }
+
+  // Run verification in the worktree
+  log("info", "Running verification...");
+  const verifyCommands = detectVerificationCommands(worktree.path);
+  if (verifyCommands.length > 0) {
+    const verification = await runVerification(verifyCommands, worktree.path);
+
+    addTaskLog(db, {
+      task_id: task.id,
+      stage: "verify",
+      attempt: task.attempt_count + 1,
+      exit_code: verification.passed ? 0 : 1,
+      verdict: verification.passed ? "pass" : "fail",
+      feedback: verification.passed ? null : formatVerificationFeedback(verification),
+      input_tokens: null,
+      output_tokens: null,
+      cost_usd: null,
+      duration_ms: verification.duration_ms,
+    });
+
+    if (!verification.passed) {
+      const feedback = formatVerificationFeedback(verification);
+      log("warn", `Verification failed:\n${feedback.slice(0, 500)}`);
+      handleWorkerFailure(db, task, feedback, log);
+      return;
+    }
+  }
+
+  // Transition: in_progress -> in_review
+  updateTaskStatus(db, task.id, "in_review");
+  log("info", "Verification passed.");
+
+  // Run LLM review
+  if (cfg.runReview) {
+    log("info", "Running review...");
+    const diff = await getDiff(worktree.path);
+
+    if (diff.trim().length === 0) {
+      log("warn", "No diff found — skipping review");
+    } else {
+      const reviewConfig: ReviewConfig = {
+        cwd: worktree.path,
+        model: cfg.reviewModel || cfg.model,
+        maxBudgetUsd: 1.0,
+        maxTurns: 20,
+      };
+
+      const reviewResult = await spawnReviewer(taskContext, diff, reviewConfig);
+
+      addTaskLog(db, {
+        task_id: task.id,
+        stage: "review",
+        attempt: task.attempt_count + 1,
+        exit_code: reviewResult.success ? 0 : 1,
+        verdict: reviewResult.output?.verdict ?? (reviewResult.success ? "unknown" : "error"),
+        feedback: reviewResult.output ? formatReviewFeedback(reviewResult.output) : reviewResult.raw_result,
+        input_tokens: null,
+        output_tokens: null,
+        cost_usd: reviewResult.cost_usd,
+        duration_ms: reviewResult.duration_ms,
+      });
+
+      if (reviewResult.success && reviewResult.output) {
+        const review = reviewResult.output;
+
+        if (review.verdict === "reject") {
+          const feedback = formatReviewFeedback(review);
+          log("warn", `Review rejected:\n${feedback.slice(0, 500)}`);
+          handleWorkerFailure(db, task, `Review rejected: ${feedback}`, log);
+          return;
+        }
+
+        if (review.verdict === "request_changes") {
+          const criticalIssues = review.issues.filter(i => i.severity === "critical" || i.severity === "major");
+          if (criticalIssues.length > 0) {
+            const feedback = formatReviewFeedback(review);
+            log("warn", `Review requests changes (${criticalIssues.length} critical/major issues):\n${feedback.slice(0, 500)}`);
+            handleWorkerFailure(db, task, `Review: ${feedback}`, log);
+            return;
+          }
+          // Minor/nit issues only — proceed with merge
+          log("info", `Review approved with minor issues (${review.issues.length} nits)`);
+        } else {
+          log("info", "Review approved");
+        }
+      } else if (!reviewResult.success) {
+        // Review failed to run — log but don't block merge
+        // (verification already passed, review is a bonus gate)
+        log("warn", `Review subagent failed: ${reviewResult.error_subtype ?? "unknown"} — proceeding with merge`);
+      }
+    }
+  }
+
+  // Transition: in_review -> in_merge_queue
+  updateTaskStatus(db, task.id, "in_merge_queue");
+
+  // Process merge
+  const release = acquireMergeLock(db);
+  if (!release) {
+    log("warn", "Merge lock held by another process — waiting");
+    // In Phase 0 (sequential), this shouldn't happen
+    updateTaskStatus(db, task.id, "in_progress");
+    return;
+  }
+
+  try {
+    const mergeResult = await processMerge(
+      cfg.repoPath,
+      worktree.path,
+      branchName,
+      task.title,
+    );
+
+    if (mergeResult.ok) {
+      updateTaskStatus(db, task.id, "done");
+      log("info", `Task ${task.title} merged successfully`);
+    } else {
+      log("warn", `Merge failed (${mergeResult.reason}): ${mergeResult.details.slice(0, 300)}`);
+      // Return to in_progress for retry
+      updateTaskStatus(db, task.id, "in_progress");
+      updateTaskMetrics(db, task.id, {
+        error_summary: `Merge ${mergeResult.reason}: ${mergeResult.details.slice(0, 500)}`,
+      });
+    }
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Build escalation guidance based on attempt number.
+ * Each retry gets progressively stronger hints (spec §4.1 step 7).
+ */
+function buildEscalationHint(attempt: number, errorDetails: string): string {
+  switch (attempt) {
+    case 1:
+      // Retry 1: just feed back the specific error
+      return errorDetails;
+    case 2:
+      // Retry 2: suggest simplifying scope
+      return [
+        "ESCALATION: Previous attempt failed. Try a simpler approach.",
+        "Focus on the minimum change needed. If the task has multiple parts, implement only the core requirement first.",
+        "",
+        "Previous error:",
+        errorDetails,
+      ].join("\n");
+    case 3:
+      // Retry 3: explicit approach hint
+      return [
+        "ESCALATION: Two previous attempts failed. Try a fundamentally different approach.",
+        "Do NOT repeat what was tried before. Consider:",
+        "- A different algorithm or data structure",
+        "- Breaking the problem into smaller steps",
+        "- Using existing utilities or libraries instead of writing from scratch",
+        "",
+        "Previous error:",
+        errorDetails,
+      ].join("\n");
+    case 4:
+      // Retry 4: enhanced context, more careful
+      return [
+        "ESCALATION: Three previous attempts failed. Take extra care.",
+        "Before writing any code:",
+        "1. Read ALL relevant files thoroughly",
+        "2. Check for existing patterns in the codebase to follow",
+        "3. Run the test suite first to understand what passes",
+        "4. Plan your approach step by step before implementing",
+        "",
+        "Previous error:",
+        errorDetails,
+      ].join("\n");
+    default:
+      return errorDetails;
+  }
+}
+
+/** Handle a worker failure with retry/escalation logic. */
+function handleWorkerFailure(
+  db: Database.Database,
+  task: Task,
+  errorDetails: string,
+  log: (level: LogLevel, message: string) => void,
+): void {
+  const updatedTask = getTask(db, task.id)!;
+  const attempt = updatedTask.attempt_count;
+
+  if (attempt >= task.max_attempts) {
+    log("error", `Task ${task.id} exhausted all ${task.max_attempts} attempts — marking as failed`);
+    updateTaskStatus(db, task.id, "failed");
+    updateTaskMetrics(db, task.id, {
+      error_summary: `Retries exhausted. Last error: ${errorDetails.slice(0, 500)}`,
+    });
+    return;
+  }
+
+  // Build escalation feedback for the next attempt
+  const feedback = buildEscalationHint(attempt, errorDetails);
+
+  updateTaskMetrics(db, task.id, {
+    error_summary: feedback.slice(0, 2000),
+  });
+
+  // Return to ready for retry (in_progress -> failed -> pending -> ready)
+  updateTaskStatus(db, task.id, "failed");
+  updateTaskStatus(db, task.id, "pending");
+  // Immediately promote back to ready since dependencies are still satisfied
+  updateTaskStatus(db, task.id, "ready");
+
+  log("info", `Task ${task.id} failed (attempt ${attempt}/${task.max_attempts}), requeueing with escalation level ${attempt}`);
+}
+
