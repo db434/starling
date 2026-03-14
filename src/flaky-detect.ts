@@ -154,6 +154,12 @@ export async function detectFlakyTests(
   for (const [name, outcomes] of testOutcomes) {
     if (outcomes.length === 0) continue;
 
+    // Test not seen in all runs — treat as flaky (intermittently skipped)
+    if (outcomes.length < runs) {
+      flaky.push(name);
+      continue;
+    }
+
     const allPassed = outcomes.every(Boolean);
     const allFailed = outcomes.every((o) => !o);
 

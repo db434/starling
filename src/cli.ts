@@ -592,11 +592,15 @@ async function runResume(argv: string[]): Promise<void> {
   console.log();
 
   // Reset failed tasks to pending so they can be retried
+  // Note: tasks in in_progress/in_review/in_merge_queue are handled by
+  // crash recovery (recoverStalledTasks) which always runs on resume.
   const failedTasks = getAllTasks(db).filter((t) => t.status === "failed");
   for (const task of failedTasks) {
     if (task.attempt_count < task.max_attempts) {
       updateTaskStatus(db, task.id, "pending");
-      console.log(`  Re-queued failed task: ${task.title} (${task.attempt_count}/${task.max_attempts} attempts used)`);
+      console.log(`  Re-queued: ${task.title} (${task.attempt_count}/${task.max_attempts} attempts used)`);
+    } else {
+      console.log(`  Exhausted: ${task.title} (${task.max_attempts}/${task.max_attempts} attempts — cannot retry)`);
     }
   }
 
