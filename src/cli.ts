@@ -15,6 +15,7 @@ import { insertDependency } from "./dependencies.js";
 import { runOrchestrator } from "./orchestrator.js";
 import { decompose } from "./planner.js";
 import { initClaudeMd } from "./claudemd.js";
+import { computeRunMetrics, getTaskMetrics, formatMetricsReport } from "./metrics.js";
 import type { CreateTaskInput, Task } from "./types.js";
 
 interface TaskFileEntry {
@@ -35,6 +36,7 @@ Commands:
   conductor run <repo-path> --tasks <file> [options]
   conductor plan <repo-path> --goal <description> [options]
   conductor status <repo-path> [--db <path>] [--verbose]
+  conductor metrics <repo-path> [--db <path>]
   conductor init <repo-path> [--force]
 
 Run Options:
@@ -471,6 +473,51 @@ async function runStatus(argv: string[]): Promise<void> {
   db.close();
 }
 
+function runMetricsCommand(argv: string[]): void {
+  const args = argv.slice(2);
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
+
+  const repoPath = path.resolve(args[1]);
+  let dbPath = "";
+
+  for (let i = 2; i < args.length; i++) {
+    if (args[i] === "--db") dbPath = args[++i];
+  }
+
+  if (!dbPath) {
+    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+  }
+
+  if (!fs.existsSync(dbPath)) {
+    console.error(`No conductor database found at ${dbPath}`);
+    process.exit(1);
+  }
+
+  const db = openDatabase(dbPath);
+  const metrics = computeRunMetrics(db);
+  console.log(formatMetricsReport(metrics));
+
+  // Per-task breakdown
+  const taskMetrics = getTaskMetrics(db);
+  if (taskMetrics.length > 0) {
+    console.log("--- Per-Task Breakdown ---");
+    console.log("");
+    for (const t of taskMetrics) {
+      const cost = t.cost_usd > 0 ? `$${t.cost_usd.toFixed(2)}` : "-";
+      const dur = t.duration_ms > 0 ? formatDuration(t.duration_ms) : "-";
+      const review = t.final_review_verdict ? ` review:${t.final_review_verdict}` : "";
+      const retries = t.attempts > 1 ? ` (${t.attempts} attempts)` : "";
+      console.log(`  [${t.status}] ${t.title}  ${dur}  ${cost}${retries}${review}`);
+    }
+    console.log("");
+  }
+
+  db.close();
+}
+
 function runInit(argv: string[]): void {
   const args = argv.slice(2);
   if (args.length < 2) {
@@ -504,6 +551,11 @@ async function main(): Promise<void> {
 
   if (command === "status") {
     await runStatus(process.argv);
+    return;
+  }
+
+  if (command === "metrics") {
+    runMetricsCommand(process.argv);
     return;
   }
 

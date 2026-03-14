@@ -95,3 +95,11 @@ export type { ModelTier, ModelConfig } from "./model-router.js";
 export { runOrchestrator } from "./orchestrator.js";
 export type { OrchestratorConfig, OrchestratorCallbacks } from "./orchestrator.js";
 export { generateClaudeMd, initClaudeMd } from "./claudemd.js";
+export { detectFlakyTests, isOnlyFlakyFailures } from "./flaky-detect.js";
+export type { FlakyDetectionResult } from "./flaky-detect.js";
+export {
+  computeRunMetrics,
+  getTaskMetrics,
+  formatMetricsReport,
+} from "./metrics.js";
+export type { RunMetrics, TaskMetrics } from "./metrics.js";

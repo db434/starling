@@ -23,6 +23,7 @@ import { buildTaskContext } from "./context-builder.js";
 import { runVerification, formatVerificationFeedback } from "./verification.js";
 import { detectVerificationCommands } from "./context-builder.js";
 import { spawnWorker } from "./worker.js";
+import { detectFlakyTests, isOnlyFlakyFailures } from "./flaky-detect.js";
 import {
   createWorktree,
   removeWorktree,
@@ -60,6 +61,8 @@ export interface OrchestratorConfig {
   reviewModel?: string;
   /** Max concurrent workers. Default: 1 (sequential). */
   maxConcurrency?: number;
+  /** Run flaky test detection during baseline. Default: false (adds latency). */
+  detectFlaky?: boolean;
 }
 
 const DEFAULT_CONFIG = {
@@ -72,6 +75,7 @@ const DEFAULT_CONFIG = {
   runReview: true,
   reviewModel: "",
   maxConcurrency: 1,
+  detectFlaky: false,
 };
 
 export type LogLevel = "info" | "warn" | "error";
@@ -167,6 +171,20 @@ export async function runOrchestrator(
     log("info", "No verification commands detected — skipping baseline check");
   }
 
+  // 2b. Flaky test detection
+  let knownFlaky = new Set<string>();
+  if (cfg.detectFlaky && baselineCommands.some((c) => c.name === "test")) {
+    log("info", "Running flaky test detection (3 runs)...");
+    const testCmd = baselineCommands.find((c) => c.name === "test")!;
+    const flakyResult = await detectFlakyTests(testCmd.command, testCmd.args, cfg.repoPath, 3);
+    if (flakyResult.flaky_tests.length > 0) {
+      knownFlaky = new Set(flakyResult.flaky_tests);
+      log("warn", `Detected ${flakyResult.flaky_tests.length} flaky test(s): ${flakyResult.flaky_tests.join(", ")}`);
+    } else {
+      log("info", `No flaky tests detected (${formatDurationShort(flakyResult.duration_ms)})`);
+    }
+  }
+
   // 3. Promote pending tasks with satisfied dependencies to ready
   const promoted = promotePendingToReady(db);
   if (promoted > 0) {
@@ -211,7 +229,7 @@ export async function runOrchestrator(
       callbacks?.onTaskStart?.(task);
 
       try {
-        await processTask(db, task, cfg, log);
+        await processTask(db, task, cfg, log, knownFlaky);
       } catch (err: any) {
         const msg = err.message ?? String(err);
         if (isRateLimitError(msg)) {
@@ -236,7 +254,7 @@ export async function runOrchestrator(
       }
 
       const results = await Promise.allSettled(
-        batch.map((task) => processTask(db, task, cfg, log)),
+        batch.map((task) => processTask(db, task, cfg, log, knownFlaky)),
       );
 
       // Handle results
@@ -282,6 +300,7 @@ async function processTask(
   task: Task,
   cfg: ReturnType<typeof Object.assign<typeof DEFAULT_CONFIG, OrchestratorConfig>>,
   log: (level: LogLevel, message: string) => void,
+  knownFlaky: Set<string> = new Set(),
 ): Promise<void> {
   // Transition: ready -> in_progress
   updateTaskStatus(db, task.id, "in_progress");
@@ -405,10 +424,23 @@ async function processTask(
     });
 
     if (!verification.passed) {
-      const feedback = formatVerificationFeedback(verification);
-      log("warn", `Verification failed:\n${feedback.slice(0, 500)}`);
-      handleWorkerFailure(db, task, feedback, log);
-      return;
+      // Check if failures are only from known flaky tests
+      if (knownFlaky.size > 0) {
+        const testStep = verification.steps.find((s) => s.name === "test" && !s.passed);
+        if (testStep && isOnlyFlakyFailures(testStep.stdout + "\n" + testStep.stderr, knownFlaky)) {
+          log("warn", "Verification failures are all from known flaky tests — proceeding");
+        } else {
+          const feedback = formatVerificationFeedback(verification);
+          log("warn", `Verification failed:\n${feedback.slice(0, 500)}`);
+          handleWorkerFailure(db, task, feedback, log);
+          return;
+        }
+      } else {
+        const feedback = formatVerificationFeedback(verification);
+        log("warn", `Verification failed:\n${feedback.slice(0, 500)}`);
+        handleWorkerFailure(db, task, feedback, log);
+        return;
+      }
     }
   }
 
