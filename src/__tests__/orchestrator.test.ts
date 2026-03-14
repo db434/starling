@@ -48,7 +48,7 @@ describe("estimateScopeSize", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-scope-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-scope-"));
   });
 
   afterEach(() => {

@@ -1,7 +1,7 @@
 /**
  * Live terminal monitor for orchestrator progress.
  *
- * `conductor watch <repo>` polls the SQLite database and renders a
+ * `starling watch <repo>` polls the SQLite database and renders a
  * refreshing terminal display showing task progress, active workers,
  * and recent completions.
  */
@@ -45,7 +45,7 @@ function renderFrame(db: Database.Database): string {
   const lines: string[] = [];
 
   // Header
-  lines.push("\x1b[1m  Conductor — Live Monitor\x1b[0m");
+  lines.push("\x1b[1m  Starling — Live Monitor\x1b[0m");
   lines.push("");
 
   // Progress bar

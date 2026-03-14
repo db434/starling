@@ -56,7 +56,7 @@ describe.skipIf(SKIP)("integration: spawn worker on trivial task", () => {
 
   beforeEach(() => {
     // Create a temp repo with a basic TypeScript project
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-int-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-int-"));
 
     fs.writeFileSync(
       path.join(tmpDir, "package.json"),

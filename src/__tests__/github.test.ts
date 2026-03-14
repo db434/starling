@@ -69,7 +69,7 @@ describe("buildPRBody", () => {
     expect(body).toContain("Added JWT authentication");
     expect(body).toContain("`src/auth.ts`");
     expect(body).toContain("### Add tests");
-    expect(body).toContain("Conductor");
+    expect(body).toContain("Starling");
   });
 
   it("handles tasks with no summary or files", () => {

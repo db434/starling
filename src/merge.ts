@@ -40,7 +40,7 @@ export function acquireMergeLock(db: Database.Database): (() => void) | null {
     if (row) return false; // already locked
     db.prepare(
       "INSERT INTO merge_lock (id, locked_at, locked_by) VALUES (1, CURRENT_TIMESTAMP, ?)",
-    ).run("conductor");
+    ).run("starling");
     return true;
   });
 
@@ -265,7 +265,7 @@ export async function processMerge(
   }
 
   // 3. Squash merge to main
-  const commitMessage = `${taskTitle}\n\nMerged by Conductor`;
+  const commitMessage = `${taskTitle}\n\nMerged by Starling`;
   const mergeResult = await squashMerge(repoPath, branchName, commitMessage, mainBranch);
   if (!mergeResult.ok) {
     return { ok: false, reason: "merge_failed", details: mergeResult.details };

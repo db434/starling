@@ -11,7 +11,7 @@ import type { VerificationCommand } from "../context-builder.js";
 let tmpDir: string;
 
 beforeEach(() => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-verify-"));
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-verify-"));
 });
 
 afterEach(() => {

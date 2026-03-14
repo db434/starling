@@ -15,7 +15,7 @@ let repoDir: string;
 
 beforeEach(() => {
   // Create a temp git repo with an initial commit
-  repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-wt-"));
+  repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-wt-"));
   execFileSync("git", ["init"], { cwd: repoDir });
   execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoDir });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
@@ -36,9 +36,9 @@ afterEach(() => {
 
 describe("createWorktree", () => {
   it("creates a worktree with a new branch", async () => {
-    const wt = await createWorktree(repoDir, "task-abc123", "conductor/test-branch");
+    const wt = await createWorktree(repoDir, "task-abc123", "starling/test-branch");
     expect(fs.existsSync(wt.path)).toBe(true);
-    expect(wt.branch).toBe("conductor/test-branch");
+    expect(wt.branch).toBe("starling/test-branch");
 
     // Verify the worktree has the repo files
     expect(fs.existsSync(path.join(wt.path, "README.md"))).toBe(true);
@@ -46,27 +46,27 @@ describe("createWorktree", () => {
 
   it("reuses existing branch", async () => {
     // Create branch first
-    execFileSync("git", ["branch", "conductor/existing"], { cwd: repoDir });
+    execFileSync("git", ["branch", "starling/existing"], { cwd: repoDir });
 
-    const wt = await createWorktree(repoDir, "task-def456", "conductor/existing");
+    const wt = await createWorktree(repoDir, "task-def456", "starling/existing");
     expect(fs.existsSync(wt.path)).toBe(true);
-    expect(wt.branch).toBe("conductor/existing");
+    expect(wt.branch).toBe("starling/existing");
   });
 
   it("cleans up stale worktree at same path", async () => {
-    const wt1 = await createWorktree(repoDir, "task-aaa", "conductor/first");
+    const wt1 = await createWorktree(repoDir, "task-aaa", "starling/first");
     // Create another worktree at the same task ID (simulates retry)
-    await removeWorktree(repoDir, wt1.path, "conductor/first");
-    const wt2 = await createWorktree(repoDir, "task-aaa", "conductor/second");
+    await removeWorktree(repoDir, wt1.path, "starling/first");
+    const wt2 = await createWorktree(repoDir, "task-aaa", "starling/second");
     expect(fs.existsSync(wt2.path)).toBe(true);
-    expect(wt2.branch).toBe("conductor/second");
+    expect(wt2.branch).toBe("starling/second");
   });
 });
 
 describe("removeWorktree", () => {
   it("removes worktree and optionally deletes branch", async () => {
-    const wt = await createWorktree(repoDir, "task-rm1", "conductor/to-remove");
-    await removeWorktree(repoDir, wt.path, "conductor/to-remove");
+    const wt = await createWorktree(repoDir, "task-rm1", "starling/to-remove");
+    await removeWorktree(repoDir, wt.path, "starling/to-remove");
     expect(fs.existsSync(wt.path)).toBe(false);
 
     // Branch should be deleted
@@ -74,35 +74,35 @@ describe("removeWorktree", () => {
       cwd: repoDir,
       encoding: "utf-8",
     });
-    expect(branchResult).not.toContain("conductor/to-remove");
+    expect(branchResult).not.toContain("starling/to-remove");
   });
 
   it("handles already-removed worktree gracefully", async () => {
-    const wt = await createWorktree(repoDir, "task-rm2", "conductor/gone");
+    const wt = await createWorktree(repoDir, "task-rm2", "starling/gone");
     fs.rmSync(wt.path, { recursive: true, force: true });
     // Should not throw
-    await removeWorktree(repoDir, wt.path, "conductor/gone");
+    await removeWorktree(repoDir, wt.path, "starling/gone");
   });
 });
 
 describe("listWorktrees", () => {
   it("lists all worktrees", async () => {
-    await createWorktree(repoDir, "task-ls1", "conductor/list-1");
-    await createWorktree(repoDir, "task-ls2", "conductor/list-2");
+    await createWorktree(repoDir, "task-ls1", "starling/list-1");
+    await createWorktree(repoDir, "task-ls2", "starling/list-2");
 
     const worktrees = await listWorktrees(repoDir);
     // Should include the main worktree + 2 created ones
     expect(worktrees.length).toBeGreaterThanOrEqual(2);
     const branches = worktrees.map((wt) => wt.branch);
-    expect(branches).toContain("conductor/list-1");
-    expect(branches).toContain("conductor/list-2");
+    expect(branches).toContain("starling/list-1");
+    expect(branches).toContain("starling/list-2");
   });
 });
 
 describe("cleanupOrphanedWorktrees", () => {
   it("removes worktrees not in active set", async () => {
-    const wt1 = await createWorktree(repoDir, "task-cl1", "conductor/active");
-    const wt2 = await createWorktree(repoDir, "task-cl2", "conductor/orphan");
+    const wt1 = await createWorktree(repoDir, "task-cl1", "starling/active");
+    const wt2 = await createWorktree(repoDir, "task-cl2", "starling/orphan");
 
     const activeSet = new Set([wt1.path]);
     const cleaned = await cleanupOrphanedWorktrees(repoDir, activeSet);
@@ -116,12 +116,12 @@ describe("cleanupOrphanedWorktrees", () => {
 describe("taskBranchName", () => {
   it("generates a slug-based branch name", () => {
     const name = taskBranchName("abc12345-def", "Implement Auth Endpoint");
-    expect(name).toBe("conductor/implement-auth-endpoint-abc12345");
+    expect(name).toBe("starling/implement-auth-endpoint-abc12345");
   });
 
   it("handles special characters", () => {
     const name = taskBranchName("xyz", "Fix: bug #123 (critical!)");
-    expect(name).toMatch(/^conductor\/fix-bug-123-critical/);
+    expect(name).toMatch(/^starling\/fix-bug-123-critical/);
   });
 
   it("truncates long titles", () => {

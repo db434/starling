@@ -126,7 +126,7 @@ export interface OrchestratorCallbacks {
 
 function defaultLog(level: LogLevel, message: string): void {
   const prefix = level === "error" ? "ERROR" : level === "warn" ? "WARN" : "INFO";
-  console.log(`[conductor] [${prefix}] ${message}`);
+  console.log(`[starling] [${prefix}] ${message}`);
 }
 
 /**
@@ -287,150 +287,121 @@ export async function runOrchestrator(
   const MAX_RATE_LIMIT_RETRIES = 3;
   const orchestratorStartTime = Date.now();
 
-  // 4. Main loop
-  while (iterations < cfg.maxIterations && !rateLimited) {
-    iterations++;
+  // 4. Task pool — fill slots up to maxConcurrency, replenish as tasks complete.
+  // Unlike the old batch model (Promise.allSettled), this starts new tasks as
+  // soon as a slot frees up, avoiding idle concurrency at batch boundaries.
 
-    // Get ready tasks, up to concurrency limit
+  type PoolEntry = { task: Task; promise: Promise<{ id: string; task: Task; error: any }> };
+  const inFlight = new Map<string, PoolEntry>();
+
+  /** Fill empty slots with ready tasks. */
+  const fillSlots = () => {
+    promotePendingToReady(db);
+    completeParentsWithAllChildrenDone(db);
     const readyTasks = getReadyTasks(db);
-    if (readyTasks.length === 0) {
-      // Check for deadlock
-      if (hasIncompleteTasksWithNoneReady(db)) {
-        log("error", "Deadlock detected: incomplete tasks exist but none are ready");
-        break;
-      }
+    const independentTasks = cfg.maxConcurrency > 1
+      ? filterIndependentBatch(readyTasks)
+      : readyTasks;
+    // Exclude tasks already in flight
+    const available = independentTasks.filter((t) => !inFlight.has(t.id));
 
-      // Check if all tasks are done
+    for (const task of available) {
+      if (inFlight.size >= cfg.maxConcurrency) break;
+
+      log("info", `Processing task: ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
+      callbacks?.onTaskStart?.(task);
+
+      const promise = processTask(db, task, cfg, log, knownFlaky).then(
+        () => ({ id: task.id, task, error: null as any }),
+        (err: any) => ({ id: task.id, task, error: err }),
+      );
+      inFlight.set(task.id, { task, promise });
+    }
+  };
+
+  /** Handle a completed task result. Returns true if we should stop. */
+  const handleCompletion = (result: { id: string; task: Task; error: any }): boolean => {
+    inFlight.delete(result.id);
+
+    if (!result.error) {
+      tasksProcessed++;
+      rateLimitRetries = 0;
+      return false;
+    }
+
+    const msg = result.error.message ?? String(result.error);
+    const currentTask = getTask(db, result.task.id);
+    const currentStatus = currentTask?.status ?? "in_progress";
+
+    if (isRateLimitError(msg)) {
+      rateLimitRetries++;
+      log("warn", `Rate limited on task ${result.task.id} (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES})`);
+      if (currentStatus === "in_progress") {
+        db.prepare("UPDATE tasks SET attempt_count = MAX(0, attempt_count - 1) WHERE id = ?").run(result.task.id);
+        updateTaskStatus(db, result.task.id, "failed");
+        updateTaskStatus(db, result.task.id, "pending");
+        updateTaskStatus(db, result.task.id, "ready");
+      }
+      callbacks?.onTaskFail?.(result.task, msg);
+      if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
+        log("error", `Rate limited ${rateLimitRetries} times — stopping orchestrator.`);
+        rateLimited = true;
+        return true;
+      }
+      return false;
+    }
+
+    log("error", `Unexpected error processing task ${result.task.id}: ${msg}`);
+    if (currentStatus === "in_progress") {
+      updateTaskStatus(db, result.task.id, "failed");
+    }
+    updateTaskMetrics(db, result.task.id, { error_summary: `Unexpected: ${msg}` });
+    callbacks?.onTaskFail?.(result.task, msg);
+    return false;
+  };
+
+  // Seed the pool
+  fillSlots();
+
+  while (inFlight.size > 0 && !rateLimited) {
+    iterations++;
+    if (iterations >= cfg.maxIterations) break;
+
+    // Wait for the next task to complete (any slot)
+    const result = await Promise.race(
+      [...inFlight.values()].map((entry) => entry.promise),
+    );
+
+    const shouldStop = handleCompletion(result);
+    if (shouldStop) break;
+
+    // Rate limit backoff before refilling slots
+    if (rateLimitRetries > 0 && !rateLimited) {
+      const backoffMs = 30_000 * Math.pow(2, rateLimitRetries - 1);
+      log("warn", `Rate limit backoff ${backoffMs / 1000}s...`);
+      await new Promise((r) => setTimeout(r, backoffMs));
+    }
+
+    // Refill slots with newly-eligible tasks
+    fillSlots();
+
+    // If pool is empty, check whether we're done or stuck
+    if (inFlight.size === 0) {
       const progress = getTaskProgress(db);
       callbacks?.onProgress?.(progress);
       if (progress.total === progress.done + progress.skipped) {
         log("info", "All tasks completed!");
         break;
       }
-
-      // May have in-flight tasks (in_progress, in_review, etc.)
+      if (hasIncompleteTasksWithNoneReady(db)) {
+        log("error", "Deadlock detected: incomplete tasks exist but none are ready");
+        break;
+      }
       log("info", "No ready tasks — waiting for in-flight tasks to complete");
       break;
     }
 
-    // Filter to independent (non-overlapping scope) tasks for parallel safety
-    const independentTasks = cfg.maxConcurrency > 1
-      ? filterIndependentBatch(readyTasks)
-      : readyTasks;
-    const batch = independentTasks.slice(0, cfg.maxConcurrency);
-
-    let batchCompleted = 0;
-
-    if (batch.length === 1) {
-      // Sequential path — same as before
-      const task = batch[0];
-      log("info", `Processing task: ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
-      callbacks?.onTaskStart?.(task);
-
-      try {
-        await processTask(db, task, cfg, log, knownFlaky);
-        rateLimitRetries = 0; // Reset on success
-        batchCompleted++;
-      } catch (err: any) {
-        const msg = err.message ?? String(err);
-        // Re-read task to get current state after processTask may have changed it
-        const currentTask = getTask(db, task.id);
-        const currentStatus = currentTask?.status ?? "in_progress";
-
-        if (isRateLimitError(msg)) {
-          rateLimitRetries++;
-          // Requeue: return to ready via valid state transitions.
-          // Rate limits shouldn't consume retries (not the task's fault).
-          if (currentStatus === "in_progress") {
-            db.prepare("UPDATE tasks SET attempt_count = MAX(0, attempt_count - 1) WHERE id = ?").run(task.id);
-            updateTaskStatus(db, task.id, "failed");
-            updateTaskStatus(db, task.id, "pending");
-            updateTaskStatus(db, task.id, "ready");
-          }
-          if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
-            log("error", `Rate limited ${rateLimitRetries} times — stopping orchestrator.`);
-            callbacks?.onTaskFail?.(task, msg);
-            rateLimited = true;
-            break;
-          }
-          // Exponential backoff (spec §6.4): 30s, 60s, 120s
-          const backoffMs = 30_000 * Math.pow(2, rateLimitRetries - 1);
-          log("warn", `Rate limited (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES}). Backing off ${backoffMs / 1000}s...`);
-          await new Promise((r) => setTimeout(r, backoffMs));
-          continue; // Retry the loop iteration
-        }
-        log("error", `Unexpected error processing task ${task.id}: ${msg}`);
-        if (currentStatus === "in_progress") {
-          updateTaskStatus(db, task.id, "failed");
-        }
-        updateTaskMetrics(db, task.id, { error_summary: `Unexpected: ${msg}` });
-        callbacks?.onTaskFail?.(task, msg);
-      }
-    } else {
-      // Parallel path — run batch concurrently
-      log("info", `Processing ${batch.length} tasks in parallel:`);
-      for (const task of batch) {
-        log("info", `  - ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
-        callbacks?.onTaskStart?.(task);
-      }
-
-      const results = await Promise.allSettled(
-        batch.map((task) => processTask(db, task, cfg, log, knownFlaky)),
-      );
-
-      // Handle results
-      for (let i = 0; i < results.length; i++) {
-        const result = results[i];
-        const task = batch[i];
-
-        if (result.status === "fulfilled") {
-          batchCompleted++;
-        } else if (result.status === "rejected") {
-          const msg = result.reason?.message ?? String(result.reason);
-          const currentTask = getTask(db, task.id);
-          const currentStatus = currentTask?.status ?? "in_progress";
-
-          if (isRateLimitError(msg)) {
-            rateLimitRetries++;
-            log("warn", `Rate limited on task ${task.id} (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES})`);
-            // Requeue via valid state transitions. Don't consume retries.
-            if (currentStatus === "in_progress") {
-              db.prepare("UPDATE tasks SET attempt_count = MAX(0, attempt_count - 1) WHERE id = ?").run(task.id);
-              updateTaskStatus(db, task.id, "failed");
-              updateTaskStatus(db, task.id, "pending");
-              updateTaskStatus(db, task.id, "ready");
-            }
-            callbacks?.onTaskFail?.(task, msg);
-            if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
-              rateLimited = true;
-            }
-          } else {
-            log("error", `Unexpected error processing task ${task.id}: ${msg}`);
-            if (currentStatus === "in_progress") {
-              updateTaskStatus(db, task.id, "failed");
-            }
-            updateTaskMetrics(db, task.id, { error_summary: `Unexpected: ${msg}` });
-            callbacks?.onTaskFail?.(task, msg);
-          }
-        }
-      }
-    }
-
-    // Backoff after parallel rate limit hit
-    if (rateLimitRetries > 0 && !rateLimited) {
-      const backoffMs = 30_000 * Math.pow(2, rateLimitRetries - 1);
-      log("warn", `Rate limit hit during parallel batch. Backing off ${backoffMs / 1000}s...`);
-      await new Promise((r) => setTimeout(r, backoffMs));
-    }
-
-    // Track tasks that actually completed processing (not rate-limited or crashed)
-    tasksProcessed += batchCompleted;
-
-    // Promote any newly eligible tasks and complete parent tasks
-    promotePendingToReady(db);
-    completeParentsWithAllChildrenDone(db);
-
-    // Report progress
+    // Progress reporting
     const progress = getTaskProgress(db);
     callbacks?.onProgress?.(progress);
     log("info", `Progress: ${progress.done}/${progress.total} done, ${progress.failed} failed, ${progress.pending} pending`);
@@ -478,8 +449,6 @@ export async function runOrchestrator(
         elapsed_ms: Date.now() - orchestratorStartTime,
       };
       callbacks?.onCheckpoint?.(checkpoint);
-
-      // Default checkpoint logging
       log("info", `--- Checkpoint (${tasksProcessed} tasks processed) ---`);
       log("info", `  Done: ${checkpointProgress.done}/${checkpointProgress.total}, Failed: ${checkpointProgress.failed}, Cost: $${totalCost.toFixed(2)}`);
       if (anomalies.length > 0) {
@@ -680,7 +649,11 @@ async function processTask(
     onMessage: (message) => {
       if (message.type === "assistant") {
         turnCount++;
-        log("info", `${taskLabel} Worker turn ${turnCount}`);
+        // Only log every 10th message to reduce noise — SDK "assistant" messages
+        // are per-tool-use, not per-API-turn (maxTurns counts API round-trips).
+        if (turnCount % 10 === 1) {
+          log("info", `${taskLabel} Worker message ${turnCount}`);
+        }
       }
     },
   };

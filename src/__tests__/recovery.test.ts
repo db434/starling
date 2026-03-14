@@ -15,7 +15,7 @@ let db: Database.Database;
 beforeEach(() => {
   db = openMemoryDatabase();
 
-  repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-recovery-"));
+  repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-recovery-"));
   execFileSync("git", ["init"], { cwd: repoDir });
   execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoDir });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
@@ -41,10 +41,10 @@ describe("recoverStalledTasks", () => {
     updateTaskStatus(db, task.id, "in_progress");
 
     // Create worktree but make NO commits
-    const wt = await createWorktree(repoDir, task.id, "conductor/stalled");
+    const wt = await createWorktree(repoDir, task.id, "starling/stalled");
     updateTaskMetrics(db, task.id, {
       worktree_path: wt.path,
-      branch_name: "conductor/stalled",
+      branch_name: "starling/stalled",
     });
 
     const result = await recoverStalledTasks(db, repoDir);
@@ -61,14 +61,14 @@ describe("recoverStalledTasks", () => {
     updateTaskStatus(db, task.id, "in_progress");
 
     // Create worktree and commit work
-    const wt = await createWorktree(repoDir, task.id, "conductor/has-work");
+    const wt = await createWorktree(repoDir, task.id, "starling/has-work");
     fs.writeFileSync(path.join(wt.path, "feature.ts"), "export {};\n");
     execFileSync("git", ["add", "feature.ts"], { cwd: wt.path });
     execFileSync("git", ["commit", "-m", "add feature"], { cwd: wt.path });
 
     updateTaskMetrics(db, task.id, {
       worktree_path: wt.path,
-      branch_name: "conductor/has-work",
+      branch_name: "starling/has-work",
     });
 
     const result = await recoverStalledTasks(db, repoDir);
@@ -86,14 +86,14 @@ describe("recoverStalledTasks", () => {
     updateTaskStatus(db, task.id, "in_merge_queue");
 
     // Simulate a merged branch: create branch, merge it to main
-    execFileSync("git", ["checkout", "-b", "conductor/merged-task"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "starling/merged-task"], { cwd: repoDir });
     fs.writeFileSync(path.join(repoDir, "done.ts"), "export {};\n");
     execFileSync("git", ["add", "done.ts"], { cwd: repoDir });
     execFileSync("git", ["commit", "-m", "done"], { cwd: repoDir });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
-    execFileSync("git", ["merge", "conductor/merged-task"], { cwd: repoDir });
+    execFileSync("git", ["merge", "starling/merged-task"], { cwd: repoDir });
 
-    updateTaskMetrics(db, task.id, { branch_name: "conductor/merged-task" });
+    updateTaskMetrics(db, task.id, { branch_name: "starling/merged-task" });
 
     const result = await recoverStalledTasks(db, repoDir);
     expect(result.recovered).toBe(1);
@@ -110,12 +110,12 @@ describe("recoverStalledTasks", () => {
     updateTaskStatus(db, task.id, "in_merge_queue");
 
     // Create unmerged branch with a commit NOT on main
-    execFileSync("git", ["checkout", "-b", "conductor/unmerged"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "starling/unmerged"], { cwd: repoDir });
     fs.writeFileSync(path.join(repoDir, "pending.ts"), "export {};\n");
     execFileSync("git", ["add", "pending.ts"], { cwd: repoDir });
     execFileSync("git", ["commit", "-m", "pending work"], { cwd: repoDir });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
-    updateTaskMetrics(db, task.id, { branch_name: "conductor/unmerged" });
+    updateTaskMetrics(db, task.id, { branch_name: "starling/unmerged" });
 
     const result = await recoverStalledTasks(db, repoDir);
     expect(result.recovered).toBe(1);

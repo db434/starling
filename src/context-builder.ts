@@ -254,7 +254,7 @@ export function generateRepoMap(repoPath: string, maxDepth: number = 3): string 
 }
 
 const IGNORED_DIRS = new Set([
-  "node_modules", ".git", ".conductor", "dist", "build", "coverage",
+  "node_modules", ".git", ".starling", "dist", "build", "coverage",
   ".next", ".nuxt", ".cache", "__pycache__", ".venv", "venv",
 ]);
 

@@ -15,7 +15,7 @@ beforeEach(() => {
   db = openMemoryDatabase();
 
   // Create a temp git repo with an initial commit and a package.json with test script
-  repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-merge-"));
+  repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-merge-"));
   execFileSync("git", ["init"], { cwd: repoDir });
   execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoDir });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
@@ -69,7 +69,7 @@ describe("acquireMergeLock", () => {
 describe("processMerge", () => {
   it("merges a branch with changes into main", async () => {
     // Create a worktree and make changes
-    const wt = await createWorktree(repoDir, "task-mrg1", "conductor/feature");
+    const wt = await createWorktree(repoDir, "task-mrg1", "starling/feature");
     fs.writeFileSync(path.join(wt.path, "new-file.ts"), "export const x = 1;\n");
     execFileSync("git", ["add", "new-file.ts"], { cwd: wt.path });
     execFileSync("git", ["commit", "-m", "add feature"], { cwd: wt.path });
@@ -77,7 +77,7 @@ describe("processMerge", () => {
     const result = await processMerge(
       repoDir,
       wt.path,
-      "conductor/feature",
+      "starling/feature",
       "Add new feature",
     );
 
@@ -92,12 +92,12 @@ describe("processMerge", () => {
   });
 
   it("cleans up worktree and branch after merge", async () => {
-    const wt = await createWorktree(repoDir, "task-mrg2", "conductor/cleanup-test");
+    const wt = await createWorktree(repoDir, "task-mrg2", "starling/cleanup-test");
     fs.writeFileSync(path.join(wt.path, "file.ts"), "export {};\n");
     execFileSync("git", ["add", "file.ts"], { cwd: wt.path });
     execFileSync("git", ["commit", "-m", "add file"], { cwd: wt.path });
 
-    await processMerge(repoDir, wt.path, "conductor/cleanup-test", "Test cleanup");
+    await processMerge(repoDir, wt.path, "starling/cleanup-test", "Test cleanup");
 
     // Worktree should be removed
     expect(fs.existsSync(wt.path)).toBe(false);
@@ -107,6 +107,6 @@ describe("processMerge", () => {
       cwd: repoDir,
       encoding: "utf-8",
     });
-    expect(branches).not.toContain("conductor/cleanup-test");
+    expect(branches).not.toContain("starling/cleanup-test");
   });
 });

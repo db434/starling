@@ -1,7 +1,7 @@
 /**
  * CLAUDE.md generation — analyze a repo and produce project conventions.
  *
- * Used by `conductor init` to bootstrap a CLAUDE.md so workers
+ * Used by `starling init` to bootstrap a CLAUDE.md so workers
  * understand project conventions from the first task.
  */
 import fs from "fs";

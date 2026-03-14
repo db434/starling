@@ -250,7 +250,7 @@ export function buildObservationContext(
  * Build the prompt for the observation agent.
  */
 export function buildObservationPrompt(context: string): string {
-  return `You are a self-improvement agent for a code orchestration system called Conductor.
+  return `You are a self-improvement agent for a code orchestration system called Starling.
 
 Your job is to analyze task execution logs and metrics to identify patterns that indicate opportunities for improvement, then propose specific, testable hypotheses.
 

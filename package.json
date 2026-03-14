@@ -1,10 +1,10 @@
 {
-  "name": "conductor",
+  "name": "starling",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "bin": {
-    "conductor": "./dist/cli.js"
+    "starling": "./dist/cli.js"
   },
   "scripts": {
     "build": "tsc && cp -r src/db/migrations dist/db/migrations",

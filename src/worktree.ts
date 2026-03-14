@@ -14,7 +14,7 @@ export interface WorktreeInfo {
   branch: string;
 }
 
-const WORKTREE_DIR = ".conductor-worktrees";
+const WORKTREE_DIR = ".starling-worktrees";
 
 /** Create a git worktree for a task. */
 export async function createWorktree(
@@ -190,5 +190,5 @@ export function taskBranchName(taskId: string, taskTitle: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
     .slice(0, 40);
-  return `conductor/${slug}-${taskId.slice(0, 8)}`;
+  return `starling/${slug}-${taskId.slice(0, 8)}`;
 }

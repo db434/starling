@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Conductor CLI.
+ * Starling CLI.
  *
  * Usage:
- *   conductor run <repo-path> --tasks <task-file.json>
- *   conductor run <repo-path> --tasks <task-file.json> --db <db-path>
+ *   starling run <repo-path> --tasks <task-file.json>
+ *   starling run <repo-path> --tasks <task-file.json> --db <db-path>
  */
 import fs from "fs";
 import path from "path";
@@ -40,21 +40,21 @@ function requireArg(args: string[], i: number, flag: string): string {
 
 function usage(): never {
   console.log(`
-Conductor — Agent orchestrator for coding projects
+Starling — Agent orchestrator for coding projects
 
 Commands:
-  conductor run <repo-path> --tasks <file> [options]
-  conductor resume <repo-path> [--db <path>] [options]
-  conductor plan <repo-path> --goal <description> [options]
-  conductor status <repo-path> [--db <path>] [--verbose]
-  conductor metrics <repo-path> [--db <path>]
-  conductor watch <repo-path> [--db <path>] [--interval <seconds>]
-  conductor import <repo-path> [--label <label>] [--limit <n>] [--output <file>]
-  conductor init <repo-path> [--force]
+  starling run <repo-path> --tasks <file> [options]
+  starling resume <repo-path> [--db <path>] [options]
+  starling plan <repo-path> --goal <description> [options]
+  starling status <repo-path> [--db <path>] [--verbose]
+  starling metrics <repo-path> [--db <path>]
+  starling watch <repo-path> [--db <path>] [--interval <seconds>]
+  starling import <repo-path> [--label <label>] [--limit <n>] [--output <file>]
+  starling init <repo-path> [--force]
 
 Run Options:
   --tasks <file>       JSON file with task definitions (required)
-  --db <path>          SQLite database path (default: <repo>/.conductor/conductor.db)
+  --db <path>          SQLite database path (default: <repo>/.starling/starling.db)
   --model <model>      Worker model (default: auto-routed by task complexity)
   --budget <usd>       Max budget per task in USD (default: 5.0)
   --max-turns <n>      Max turns per worker (default: 100)
@@ -172,9 +172,9 @@ function parseArgs(argv: string[]): {
   }
 
   if (!dbPath) {
-    const conductorDir = path.join(repoPath, ".conductor");
-    fs.mkdirSync(conductorDir, { recursive: true });
-    dbPath = path.join(conductorDir, "conductor.db");
+    const starlingDir = path.join(repoPath, ".starling");
+    fs.mkdirSync(starlingDir, { recursive: true });
+    dbPath = path.join(starlingDir, "starling.db");
   }
 
   return {
@@ -299,29 +299,29 @@ async function runPlan(argv: string[]): Promise<void> {
         context = context
           ? `${context}\n\nOpen GitHub Issues:\n${issueContext}`
           : `Open GitHub Issues:\n${issueContext}`;
-        console.log(`[conductor] Loaded ${issues.length} GitHub issues as context`);
+        console.log(`[starling] Loaded ${issues.length} GitHub issues as context`);
       }
     } catch (err: any) {
-      console.log(`[conductor] Could not load GitHub issues: ${err.message}`);
+      console.log(`[starling] Could not load GitHub issues: ${err.message}`);
     }
   }
 
-  console.log(`[conductor] Planning tasks for: ${repoPath}`);
-  console.log(`[conductor] Goal: ${goal.slice(0, 100)}${goal.length > 100 ? "..." : ""}`);
-  console.log(`[conductor] Model: ${model}`);
-  console.log(`[conductor] Budget: $${budget}`);
+  console.log(`[starling] Planning tasks for: ${repoPath}`);
+  console.log(`[starling] Goal: ${goal.slice(0, 100)}${goal.length > 100 ? "..." : ""}`);
+  console.log(`[starling] Model: ${model}`);
+  console.log(`[starling] Budget: $${budget}`);
   console.log();
 
   const result = await decompose(goal, { cwd: repoPath, model, maxBudgetUsd: budget }, context || undefined);
 
   if (!result.success) {
-    console.error(`[conductor] Planning failed: ${result.raw_result?.slice(0, 500) ?? "unknown error"}`);
+    console.error(`[starling] Planning failed: ${result.raw_result?.slice(0, 500) ?? "unknown error"}`);
     process.exit(1);
   }
 
-  console.log(`[conductor] Decomposed into ${result.tasks.length} tasks ($${result.cost_usd.toFixed(2)}, ${formatDuration(result.duration_ms)})`);
+  console.log(`[starling] Decomposed into ${result.tasks.length} tasks ($${result.cost_usd.toFixed(2)}, ${formatDuration(result.duration_ms)})`);
   if (result.reasoning) {
-    console.log(`[conductor] Strategy: ${result.reasoning}`);
+    console.log(`[starling] Strategy: ${result.reasoning}`);
   }
   console.log();
 
@@ -340,7 +340,7 @@ async function runPlan(argv: string[]): Promise<void> {
   const tasksJson = JSON.stringify(result.tasks, null, 2);
   if (outputFile) {
     fs.writeFileSync(outputFile, tasksJson);
-    console.log(`[conductor] Tasks written to: ${outputFile}`);
+    console.log(`[starling] Tasks written to: ${outputFile}`);
   } else if (!runAfter) {
     // Print to stdout if not running immediately
     console.log("--- Generated tasks.json ---");
@@ -349,10 +349,10 @@ async function runPlan(argv: string[]): Promise<void> {
 
   // If --run, immediately execute
   if (runAfter) {
-    const tmpFile = path.join(repoPath, ".conductor", "planned-tasks.json");
+    const tmpFile = path.join(repoPath, ".starling", "planned-tasks.json");
     fs.mkdirSync(path.dirname(tmpFile), { recursive: true });
     fs.writeFileSync(tmpFile, tasksJson);
-    console.log(`[conductor] Running planned tasks...`);
+    console.log(`[starling] Running planned tasks...`);
     console.log();
     // Re-invoke as run command
     await runCommand(repoPath, tmpFile, {});
@@ -376,7 +376,7 @@ async function runCommand(
     watchdog?: boolean;
   },
 ): Promise<void> {
-  const dbPath = overrides.dbPath ?? path.join(repoPath, ".conductor", "conductor.db");
+  const dbPath = overrides.dbPath ?? path.join(repoPath, ".starling", "starling.db");
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
   // Read tasks
@@ -391,11 +391,11 @@ async function runCommand(
   const model = overrides.model ?? "claude-sonnet-4-6";
   const budget = overrides.budget ?? 5.0;
 
-  console.log(`[conductor] Repository: ${repoPath}`);
-  console.log(`[conductor] Database: ${dbPath}`);
-  console.log(`[conductor] Tasks: ${tasksJson.length}`);
-  console.log(`[conductor] Model: ${model}`);
-  console.log(`[conductor] Budget per task: $${budget}`);
+  console.log(`[starling] Repository: ${repoPath}`);
+  console.log(`[starling] Database: ${dbPath}`);
+  console.log(`[starling] Tasks: ${tasksJson.length}`);
+  console.log(`[starling] Model: ${model}`);
+  console.log(`[starling] Budget per task: $${budget}`);
   console.log();
 
   // Create tasks in the database
@@ -436,7 +436,7 @@ async function runCommand(
   do {
     rotation++;
     if (rotation > 1) {
-      console.log(`[conductor] Rotating orchestrator (session ${rotation})...`);
+      console.log(`[starling] Rotating orchestrator (session ${rotation})...`);
     }
     exitReason = await runOrchestrator(db, {
       repoPath,
@@ -478,12 +478,12 @@ async function runStatus(argv: string[]): Promise<void> {
   }
 
   if (!dbPath) {
-    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+    dbPath = path.join(repoPath, ".starling", "starling.db");
   }
 
   if (!fs.existsSync(dbPath)) {
-    console.error(`No conductor database found at ${dbPath}`);
-    console.error("Run 'conductor run' first to create the database.");
+    console.error(`No starling database found at ${dbPath}`);
+    console.error("Run 'starling run' first to create the database.");
     process.exit(1);
   }
 
@@ -491,8 +491,8 @@ async function runStatus(argv: string[]): Promise<void> {
   const tasks = getAllTasks(db);
   const progress = getTaskProgress(db);
 
-  console.log(`[conductor] Status for: ${repoPath}`);
-  console.log(`[conductor] Database: ${dbPath}`);
+  console.log(`[starling] Status for: ${repoPath}`);
+  console.log(`[starling] Database: ${dbPath}`);
   console.log();
 
   // Progress bar
@@ -504,14 +504,18 @@ async function runStatus(argv: string[]): Promise<void> {
   console.log(`  Done: ${progress.done}  Failed: ${progress.failed}  Blocked: ${progress.blocked}  Pending: ${progress.pending}  In-flight: ${progress.in_progress}`);
   console.log();
 
-  // Task list
+  // Task list — use cumulative cost/duration from task_logs for accuracy
+  // (task-level cost_usd only stores the latest attempt, not the sum)
   let totalCost = 0;
   let totalDuration = 0;
 
   for (const task of tasks) {
     const icon = statusIcon(task.status);
-    const cost = task.cost_usd > 0 ? `$${task.cost_usd.toFixed(2)}` : "";
-    const dur = task.duration_ms > 0 ? formatDuration(task.duration_ms) : "";
+    const logs = getTaskLogs(db, task.id);
+    const cumulCost = logs.reduce((sum, l) => sum + (l.cost_usd ?? 0), 0);
+    const cumulDur = logs.reduce((sum, l) => sum + (l.duration_ms ?? 0), 0);
+    const cost = cumulCost > 0 ? `$${cumulCost.toFixed(2)}` : "";
+    const dur = cumulDur > 0 ? formatDuration(cumulDur) : "";
     const attempts = task.attempt_count > 1 ? ` (${task.attempt_count} attempts)` : "";
     console.log(`  ${icon} ${task.title}  ${dur}  ${cost}${attempts}`);
 
@@ -520,7 +524,6 @@ async function runStatus(argv: string[]): Promise<void> {
     }
 
     if (verbose) {
-      const logs = getTaskLogs(db, task.id);
       for (const log of logs) {
         const logCost = log.cost_usd ? ` $${log.cost_usd.toFixed(2)}` : "";
         const logDur = log.duration_ms ? ` ${formatDuration(log.duration_ms)}` : "";
@@ -531,8 +534,8 @@ async function runStatus(argv: string[]): Promise<void> {
       }
     }
 
-    totalCost += task.cost_usd;
-    totalDuration += task.duration_ms;
+    totalCost += cumulCost;
+    totalDuration += cumulDur;
   }
 
   console.log();
@@ -556,11 +559,11 @@ function runMetricsCommand(argv: string[]): void {
   }
 
   if (!dbPath) {
-    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+    dbPath = path.join(repoPath, ".starling", "starling.db");
   }
 
   if (!fs.existsSync(dbPath)) {
-    console.error(`No conductor database found at ${dbPath}`);
+    console.error(`No starling database found at ${dbPath}`);
     process.exit(1);
   }
 
@@ -623,12 +626,12 @@ async function runResume(argv: string[]): Promise<void> {
   }
 
   if (!dbPath) {
-    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+    dbPath = path.join(repoPath, ".starling", "starling.db");
   }
 
   if (!fs.existsSync(dbPath)) {
-    console.error(`No conductor database found at ${dbPath}`);
-    console.error("Run 'conductor run' first to create tasks.");
+    console.error(`No starling database found at ${dbPath}`);
+    console.error("Run 'starling run' first to create tasks.");
     process.exit(1);
   }
 
@@ -640,10 +643,10 @@ async function runResume(argv: string[]): Promise<void> {
   const db = openDatabase(dbPath);
   const progress = getTaskProgress(db);
 
-  console.log(`[conductor] Resuming: ${repoPath}`);
-  console.log(`[conductor] Database: ${dbPath}`);
-  console.log(`[conductor] Existing tasks: ${progress.total} (${progress.done} done, ${progress.failed} failed, ${progress.pending + progress.in_progress} remaining)`);
-  console.log(`[conductor] Model: ${model}`);
+  console.log(`[starling] Resuming: ${repoPath}`);
+  console.log(`[starling] Database: ${dbPath}`);
+  console.log(`[starling] Existing tasks: ${progress.total} (${progress.done} done, ${progress.failed} failed, ${progress.pending + progress.in_progress} remaining)`);
+  console.log(`[starling] Model: ${model}`);
   console.log();
 
   // Reset failed tasks to pending so they can be retried
@@ -673,7 +676,7 @@ async function runResume(argv: string[]): Promise<void> {
   do {
     rotation++;
     if (rotation > 1) {
-      console.log(`[conductor] Rotating orchestrator (session ${rotation})...`);
+      console.log(`[starling] Rotating orchestrator (session ${rotation})...`);
     }
     exitReason = await runOrchestrator(db, {
       repoPath,
@@ -717,18 +720,18 @@ async function runImport(argv: string[]): Promise<void> {
     }
   }
 
-  console.log(`[conductor] Importing issues from: ${repoPath}`);
+  console.log(`[starling] Importing issues from: ${repoPath}`);
   if (labels.length > 0) {
-    console.log(`[conductor] Filtering by labels: ${labels.join(", ")}`);
+    console.log(`[starling] Filtering by labels: ${labels.join(", ")}`);
   }
 
   const issues = await listIssues(repoPath, limit, labels.length > 0 ? labels : undefined);
   if (issues.length === 0) {
-    console.log("[conductor] No open issues found.");
+    console.log("[starling] No open issues found.");
     return;
   }
 
-  console.log(`[conductor] Found ${issues.length} issue(s)`);
+  console.log(`[starling] Found ${issues.length} issue(s)`);
   const tasks = issuesToTaskEntries(issues);
 
   for (const task of tasks) {
@@ -739,8 +742,8 @@ async function runImport(argv: string[]): Promise<void> {
   const tasksJson = JSON.stringify(tasks, null, 2);
   if (outputFile) {
     fs.writeFileSync(outputFile, tasksJson);
-    console.log(`[conductor] Tasks written to: ${outputFile}`);
-    console.log(`[conductor] Run: conductor run ${repoPath} --tasks ${outputFile}`);
+    console.log(`[starling] Tasks written to: ${outputFile}`);
+    console.log(`[starling] Run: starling run ${repoPath} --tasks ${outputFile}`);
   } else {
     console.log("--- Generated tasks.json ---");
     console.log(tasksJson);
@@ -766,12 +769,12 @@ function runWatch(argv: string[]): void {
   }
 
   if (!dbPath) {
-    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+    dbPath = path.join(repoPath, ".starling", "starling.db");
   }
 
   if (!fs.existsSync(dbPath)) {
-    console.error(`No conductor database found at ${dbPath}`);
-    console.error("Run 'conductor run' first, then watch in another terminal.");
+    console.error(`No starling database found at ${dbPath}`);
+    console.error("Run 'starling run' first, then watch in another terminal.");
     process.exit(1);
   }
 
@@ -801,9 +804,9 @@ function runInit(argv: string[]): void {
 
   const result = initClaudeMd(repoPath, force);
   if (result) {
-    console.log(`[conductor] Generated CLAUDE.md at: ${result}`);
+    console.log(`[starling] Generated CLAUDE.md at: ${result}`);
   } else {
-    console.log("[conductor] CLAUDE.md already exists. Use --force to overwrite.");
+    console.log("[starling] CLAUDE.md already exists. Use --force to overwrite.");
   }
 }
 

@@ -41,7 +41,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
 }
 
 beforeEach(() => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-test-"));
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-test-"));
 });
 
 afterEach(() => {

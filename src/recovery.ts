@@ -133,11 +133,31 @@ export async function recoverStalledTasks(
       }
 
       case "in_review": {
-        // Review was interrupted — keep in in_review for retry
+        // Review was interrupted. Check if worktree still exists —
+        // if not, reset to ready so the task reruns from scratch.
         if (task.worktree_path) {
-          activeWorktreePaths.add(task.worktree_path);
+          try {
+            const { statSync } = await import("fs");
+            statSync(task.worktree_path);
+            // Worktree exists — requeue for review by moving back to in_progress
+            // (processTask will detect existing committed work and skip to review)
+            activeWorktreePaths.add(task.worktree_path);
+            result.recovered++;
+          } catch {
+            // Worktree gone — full reset: in_review -> in_progress -> failed -> pending
+            updateTaskStatus(db, task.id, "in_progress");
+            updateTaskStatus(db, task.id, "failed");
+            updateTaskStatus(db, task.id, "pending");
+            db.prepare("UPDATE tasks SET worktree_path = NULL, branch_name = NULL WHERE id = ?").run(task.id);
+            result.recovered++;
+          }
+        } else {
+          // No worktree recorded — reset to pending
+          updateTaskStatus(db, task.id, "in_progress");
+          updateTaskStatus(db, task.id, "failed");
+          updateTaskStatus(db, task.id, "pending");
+          result.recovered++;
         }
-        result.recovered++;
         break;
       }
 

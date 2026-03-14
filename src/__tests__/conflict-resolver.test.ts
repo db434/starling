@@ -7,7 +7,7 @@ import { buildConflictPrompt, CONFLICT_OUTPUT_SCHEMA } from "../conflict-resolve
 let tmpDir: string;
 
 beforeEach(() => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-conflict-"));
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "starling-conflict-"));
 });
 
 afterEach(() => {
@@ -19,13 +19,13 @@ describe("buildConflictPrompt", () => {
     const prompt = buildConflictPrompt({
       cwd: tmpDir,
       taskTitle: "Add auth middleware",
-      branchName: "conductor/task-abc123",
+      branchName: "starling/task-abc123",
       targetBranch: "main",
       conflictDetails: "CONFLICT (content): Merge conflict in src/auth.ts",
     });
 
     expect(prompt).toContain("Add auth middleware");
-    expect(prompt).toContain("conductor/task-abc123");
+    expect(prompt).toContain("starling/task-abc123");
     expect(prompt).toContain("main");
     expect(prompt).toContain("CONFLICT (content)");
   });
