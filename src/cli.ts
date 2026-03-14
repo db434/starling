@@ -10,7 +10,7 @@ import fs from "fs";
 import path from "path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./db/schema.js";
-import { createTask, getTask, getAllTasks, getTaskLogs, getTaskProgress } from "./tasks.js";
+import { createTask, getTask, getAllTasks, getTaskLogs, getTaskProgress, updateTaskStatus, promotePendingToReady } from "./tasks.js";
 import { insertDependency } from "./dependencies.js";
 import { runOrchestrator } from "./orchestrator.js";
 import { decompose } from "./planner.js";
@@ -36,6 +36,7 @@ Conductor — Agent orchestrator for coding projects
 
 Commands:
   conductor run <repo-path> --tasks <file> [options]
+  conductor resume <repo-path> [--db <path>] [options]
   conductor plan <repo-path> --goal <description> [options]
   conductor status <repo-path> [--db <path>] [--verbose]
   conductor metrics <repo-path> [--db <path>]
@@ -534,6 +535,95 @@ function runMetricsCommand(argv: string[]): void {
   db.close();
 }
 
+async function runResume(argv: string[]): Promise<void> {
+  const args = argv.slice(2);
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
+
+  const repoPath = path.resolve(args[1]);
+  let dbPath = "";
+  let model = "claude-sonnet-4-6";
+  let budget = 5.0;
+  let maxTurns = 100;
+  let maxIterations = 50;
+  let enforceScope = true;
+  let runReview = true;
+  let concurrency = 1;
+  let detectFlaky = false;
+
+  for (let i = 2; i < args.length; i++) {
+    switch (args[i]) {
+      case "--db": dbPath = args[++i]; break;
+      case "--model": model = args[++i]; break;
+      case "--budget": budget = parseFloat(args[++i]); break;
+      case "--max-turns": maxTurns = parseInt(args[++i], 10); break;
+      case "--max-iterations": maxIterations = parseInt(args[++i], 10); break;
+      case "--no-scope": enforceScope = false; break;
+      case "--no-review": runReview = false; break;
+      case "--concurrency": concurrency = parseInt(args[++i], 10); break;
+      case "--detect-flaky": detectFlaky = true; break;
+    }
+  }
+
+  if (!dbPath) {
+    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+  }
+
+  if (!fs.existsSync(dbPath)) {
+    console.error(`No conductor database found at ${dbPath}`);
+    console.error("Run 'conductor run' first to create tasks.");
+    process.exit(1);
+  }
+
+  if (!fs.existsSync(repoPath)) {
+    console.error(`Error: Repository path does not exist: ${repoPath}`);
+    process.exit(1);
+  }
+
+  const db = openDatabase(dbPath);
+  const progress = getTaskProgress(db);
+
+  console.log(`[conductor] Resuming: ${repoPath}`);
+  console.log(`[conductor] Database: ${dbPath}`);
+  console.log(`[conductor] Existing tasks: ${progress.total} (${progress.done} done, ${progress.failed} failed, ${progress.pending + progress.in_progress} remaining)`);
+  console.log(`[conductor] Model: ${model}`);
+  console.log();
+
+  // Reset failed tasks to pending so they can be retried
+  const failedTasks = getAllTasks(db).filter((t) => t.status === "failed");
+  for (const task of failedTasks) {
+    if (task.attempt_count < task.max_attempts) {
+      updateTaskStatus(db, task.id, "pending");
+      console.log(`  Re-queued failed task: ${task.title} (${task.attempt_count}/${task.max_attempts} attempts used)`);
+    }
+  }
+
+  // Promote any newly eligible tasks
+  promotePendingToReady(db);
+
+  const startTime = Date.now();
+  await runOrchestrator(db, {
+    repoPath,
+    dbPath,
+    model,
+    maxBudgetPerTask: budget,
+    maxTurnsPerTask: maxTurns,
+    maxIterations: maxIterations,
+    runRecovery: true, // Always run recovery on resume
+    enforceScope,
+    runReview,
+    maxConcurrency: concurrency,
+    detectFlaky,
+  });
+  const totalDuration = Date.now() - startTime;
+
+  const allTasks = getAllTasks(db);
+  printSummary(db, allTasks.map((t) => t.id), totalDuration);
+  db.close();
+}
+
 async function runImport(argv: string[]): Promise<void> {
   const args = argv.slice(2);
   if (args.length < 2) {
@@ -646,6 +736,11 @@ function runInit(argv: string[]): void {
 
 async function main(): Promise<void> {
   const command = process.argv[2];
+
+  if (command === "resume") {
+    await runResume(process.argv);
+    return;
+  }
 
   if (command === "plan") {
     await runPlan(process.argv);
