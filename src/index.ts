@@ -104,3 +104,14 @@ export {
 } from "./metrics.js";
 export type { RunMetrics, TaskMetrics } from "./metrics.js";
 export { startWatch, renderSnapshot } from "./watch.js";
+export {
+  isGhAvailable,
+  hasGitHubRemote,
+  pushBranch,
+  createPR,
+  buildPRBody,
+  listIssues,
+  getIssue,
+  issuesToTaskEntries,
+} from "./github.js";
+export type { PRInfo, GitHubIssue } from "./github.js";

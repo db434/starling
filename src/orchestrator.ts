@@ -34,6 +34,7 @@ import { acquireMergeLock, processMerge } from "./merge.js";
 import { recoverStalledTasks } from "./recovery.js";
 import { trackWorker, installShutdownHandlers } from "./shutdown.js";
 import { resolveModel } from "./model-router.js";
+import path from "path";
 import type { Task } from "./types.js";
 import type { WorkerConfig } from "./worker.js";
 import type { ReviewConfig } from "./review.js";
@@ -91,6 +92,48 @@ export interface OrchestratorCallbacks {
 function defaultLog(level: LogLevel, message: string): void {
   const prefix = level === "error" ? "ERROR" : level === "warn" ? "WARN" : "INFO";
   console.log(`[conductor] [${prefix}] ${message}`);
+}
+
+/**
+ * Check if two sets of allowed_paths overlap.
+ * Overlapping scopes mean tasks can't safely run in parallel.
+ */
+export function pathsOverlap(a: string[] | null, b: string[] | null): boolean {
+  // If either has no scope restriction, they potentially overlap everything
+  if (!a || a.length === 0 || !b || b.length === 0) return true;
+
+  for (const pa of a) {
+    const na = path.normalize(pa);
+    for (const pb of b) {
+      const nb = path.normalize(pb);
+      // Check if one is a prefix of the other
+      if (na === nb) return true;
+      const rel = path.relative(na, nb);
+      if (!rel.startsWith("..")) return true;
+      const relReverse = path.relative(nb, na);
+      if (!relReverse.startsWith("..")) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Filter a batch of tasks to only include those with non-overlapping scopes.
+ * Returns the largest set of tasks that can safely run in parallel.
+ */
+function filterIndependentBatch(tasks: Task[]): Task[] {
+  const batch: Task[] = [];
+
+  for (const task of tasks) {
+    const overlaps = batch.some(
+      (existing) => pathsOverlap(existing.allowed_paths, task.allowed_paths),
+    );
+    if (!overlaps) {
+      batch.push(task);
+    }
+  }
+
+  return batch;
 }
 
 /** Detect rate limit errors from SDK/worker output. */
@@ -220,7 +263,11 @@ export async function runOrchestrator(
       break;
     }
 
-    const batch = readyTasks.slice(0, cfg.maxConcurrency);
+    // Filter to independent (non-overlapping scope) tasks for parallel safety
+    const independentTasks = cfg.maxConcurrency > 1
+      ? filterIndependentBatch(readyTasks)
+      : readyTasks;
+    const batch = independentTasks.slice(0, cfg.maxConcurrency);
 
     if (batch.length === 1) {
       // Sequential path — same as before

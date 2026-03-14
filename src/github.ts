@@ -88,6 +88,121 @@ export async function createPR(
   };
 }
 
+/** A GitHub issue as returned by gh CLI. */
+export interface GitHubIssue {
+  number: number;
+  title: string;
+  body: string;
+  labels: string[];
+  state: string;
+  url: string;
+}
+
+/**
+ * List open issues from a GitHub repo.
+ *
+ * @param cwd - Repo directory (must have a GitHub remote)
+ * @param limit - Max issues to fetch (default: 30)
+ * @param labels - Filter by labels (optional)
+ */
+export async function listIssues(
+  cwd: string,
+  limit: number = 30,
+  labels?: string[],
+): Promise<GitHubIssue[]> {
+  const args = [
+    "issue", "list",
+    "--state", "open",
+    "--limit", String(limit),
+    "--json", "number,title,body,labels,state,url",
+  ];
+
+  if (labels && labels.length > 0) {
+    args.push("--label", labels.join(","));
+  }
+
+  const { stdout } = await execFileAsync("gh", args, {
+    cwd,
+    timeout: 15_000,
+  });
+
+  const raw = JSON.parse(stdout) as Array<{
+    number: number;
+    title: string;
+    body: string;
+    labels: Array<{ name: string }>;
+    state: string;
+    url: string;
+  }>;
+
+  return raw.map((issue) => ({
+    number: issue.number,
+    title: issue.title,
+    body: issue.body ?? "",
+    labels: issue.labels.map((l) => l.name),
+    state: issue.state,
+    url: issue.url,
+  }));
+}
+
+/**
+ * Get a single issue by number.
+ */
+export async function getIssue(cwd: string, number: number): Promise<GitHubIssue> {
+  const { stdout } = await execFileAsync("gh", [
+    "issue", "view", String(number),
+    "--json", "number,title,body,labels,state,url",
+  ], {
+    cwd,
+    timeout: 15_000,
+  });
+
+  const issue = JSON.parse(stdout);
+  return {
+    number: issue.number,
+    title: issue.title,
+    body: issue.body ?? "",
+    labels: (issue.labels ?? []).map((l: any) => l.name),
+    state: issue.state,
+    url: issue.url,
+  };
+}
+
+/**
+ * Convert GitHub issues to task file entries for the conductor.
+ *
+ * Maps issue title → task title, issue body → task description.
+ * Labels with "priority:" prefix map to task priority.
+ */
+export function issuesToTaskEntries(
+  issues: GitHubIssue[],
+): Array<{
+  title: string;
+  description: string;
+  priority: "critical" | "important" | "nice_to_have";
+}> {
+  return issues.map((issue) => {
+    let priority: "critical" | "important" | "nice_to_have" = "important";
+
+    for (const label of issue.labels) {
+      const lower = label.toLowerCase();
+      if (lower === "priority:critical" || lower === "critical" || lower === "p0") {
+        priority = "critical";
+      } else if (lower === "priority:nice_to_have" || lower === "nice to have" || lower === "p2") {
+        priority = "nice_to_have";
+      }
+    }
+
+    return {
+      title: `#${issue.number}: ${issue.title}`,
+      description: issue.body.length > 0
+        ? `GitHub Issue: ${issue.url}\n\n${issue.body}`
+        : `GitHub Issue: ${issue.url}`,
+      priority,
+    };
+  });
+}
+
 /**
  * Build a PR body from a list of completed task summaries.
  */

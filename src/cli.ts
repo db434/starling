@@ -15,6 +15,7 @@ import { insertDependency } from "./dependencies.js";
 import { runOrchestrator } from "./orchestrator.js";
 import { decompose } from "./planner.js";
 import { initClaudeMd } from "./claudemd.js";
+import { listIssues, issuesToTaskEntries } from "./github.js";
 import { computeRunMetrics, getTaskMetrics, formatMetricsReport } from "./metrics.js";
 import { startWatch } from "./watch.js";
 import type { CreateTaskInput, Task } from "./types.js";
@@ -39,6 +40,7 @@ Commands:
   conductor status <repo-path> [--db <path>] [--verbose]
   conductor metrics <repo-path> [--db <path>]
   conductor watch <repo-path> [--db <path>] [--interval <seconds>]
+  conductor import <repo-path> [--label <label>] [--limit <n>] [--output <file>]
   conductor init <repo-path> [--force]
 
 Run Options:
@@ -532,6 +534,56 @@ function runMetricsCommand(argv: string[]): void {
   db.close();
 }
 
+async function runImport(argv: string[]): Promise<void> {
+  const args = argv.slice(2);
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
+
+  const repoPath = path.resolve(args[1]);
+  let labels: string[] = [];
+  let limit = 30;
+  let outputFile = "";
+
+  for (let i = 2; i < args.length; i++) {
+    switch (args[i]) {
+      case "--label": labels.push(args[++i]); break;
+      case "--limit": limit = parseInt(args[++i], 10); break;
+      case "--output": outputFile = args[++i]; break;
+    }
+  }
+
+  console.log(`[conductor] Importing issues from: ${repoPath}`);
+  if (labels.length > 0) {
+    console.log(`[conductor] Filtering by labels: ${labels.join(", ")}`);
+  }
+
+  const issues = await listIssues(repoPath, limit, labels.length > 0 ? labels : undefined);
+  if (issues.length === 0) {
+    console.log("[conductor] No open issues found.");
+    return;
+  }
+
+  console.log(`[conductor] Found ${issues.length} issue(s)`);
+  const tasks = issuesToTaskEntries(issues);
+
+  for (const task of tasks) {
+    console.log(`  [${task.priority}] ${task.title}`);
+  }
+  console.log();
+
+  const tasksJson = JSON.stringify(tasks, null, 2);
+  if (outputFile) {
+    fs.writeFileSync(outputFile, tasksJson);
+    console.log(`[conductor] Tasks written to: ${outputFile}`);
+    console.log(`[conductor] Run: conductor run ${repoPath} --tasks ${outputFile}`);
+  } else {
+    console.log("--- Generated tasks.json ---");
+    console.log(tasksJson);
+  }
+}
+
 function runWatch(argv: string[]): void {
   const args = argv.slice(2);
   if (args.length < 2) {
@@ -612,6 +664,11 @@ async function main(): Promise<void> {
 
   if (command === "watch") {
     runWatch(process.argv);
+    return;
+  }
+
+  if (command === "import") {
+    await runImport(process.argv);
     return;
   }
 
