@@ -105,7 +105,7 @@ export type { PlannedTask, PlanResult, PlannerConfig } from "./planner.js";
 export { selectModelTier, resolveModel, DEFAULT_MODELS } from "./model-router.js";
 export type { ModelTier, ModelConfig } from "./model-router.js";
 export { runOrchestrator } from "./orchestrator.js";
-export type { OrchestratorConfig, OrchestratorCallbacks, OrchestratorExitReason } from "./orchestrator.js";
+export type { OrchestratorConfig, OrchestratorCallbacks, OrchestratorExitReason, ProgressCheckpoint } from "./orchestrator.js";
 export { generateClaudeMd, initClaudeMd } from "./claudemd.js";
 export { detectFlakyTests, isOnlyFlakyFailures } from "./flaky-detect.js";
 export {
@@ -116,6 +116,18 @@ export {
   detectEscalationRate,
 } from "./anomaly.js";
 export type { Anomaly, AnomalyType, AnomalyConfig } from "./anomaly.js";
+export {
+  spawnWatchdog,
+  buildWatchdogContext,
+  buildWatchdogPrompt,
+  WATCHDOG_OUTPUT_SCHEMA,
+} from "./watchdog.js";
+export type {
+  WatchdogOutput,
+  WatchdogResult,
+  WatchdogConfig,
+  WatchdogFinding,
+} from "./watchdog.js";
 export type { FlakyDetectionResult } from "./flaky-detect.js";
 export {
   computeRunMetrics,

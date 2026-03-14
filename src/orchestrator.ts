@@ -36,6 +36,7 @@ import { recoverStalledTasks } from "./recovery.js";
 import { trackWorker, installShutdownHandlers } from "./shutdown.js";
 import { resolveModel } from "./model-router.js";
 import { detectAnomalies } from "./anomaly.js";
+import { spawnWatchdog } from "./watchdog.js";
 import path from "path";
 import type { Task } from "./types.js";
 import type { WorkerConfig } from "./worker.js";
@@ -70,6 +71,10 @@ export interface OrchestratorConfig {
   maxTasksBeforeRotation?: number;
   /** Max tokens across all workers before rotation. Default: 500000. Spec §6.2. */
   maxTokensBeforeRotation?: number;
+  /** Spawn watchdog agent every N tasks. Default: 10. 0 disables. Spec §7.2. */
+  watchdogInterval?: number;
+  /** Emit progress checkpoint every N tasks. Default: 10. 0 disables. Spec §8.3. */
+  checkpointInterval?: number;
 }
 
 const DEFAULT_CONFIG = {
@@ -85,9 +90,19 @@ const DEFAULT_CONFIG = {
   detectFlaky: false,
   maxTasksBeforeRotation: 20,
   maxTokensBeforeRotation: 500_000,
+  watchdogInterval: 10,
+  checkpointInterval: 10,
 };
 
 export type LogLevel = "info" | "warn" | "error";
+
+export interface ProgressCheckpoint {
+  tasksProcessed: number;
+  progress: ReturnType<typeof getTaskProgress>;
+  totalCost: number;
+  anomalyCount: number;
+  elapsed_ms: number;
+}
 
 export interface OrchestratorCallbacks {
   onLog?: (level: LogLevel, message: string) => void;
@@ -95,6 +110,8 @@ export interface OrchestratorCallbacks {
   onTaskComplete?: (task: Task) => void;
   onTaskFail?: (task: Task, reason: string) => void;
   onProgress?: (progress: ReturnType<typeof getTaskProgress>) => void;
+  /** Called at checkpoint intervals with a structured summary (spec §8.3). */
+  onCheckpoint?: (checkpoint: ProgressCheckpoint) => void;
 }
 
 function defaultLog(level: LogLevel, message: string): void {
@@ -254,6 +271,7 @@ export async function runOrchestrator(
   let rateLimited = false;
   let tasksProcessed = 0;
   let totalTokens = 0;
+  const orchestratorStartTime = Date.now();
 
   // 4. Main loop
   while (iterations < cfg.maxIterations && !rateLimited) {
@@ -362,6 +380,50 @@ export async function runOrchestrator(
     for (const anomaly of anomalies) {
       const level = anomaly.severity === "critical" ? "error" : "warn";
       log(level, `[anomaly] ${anomaly.message}`);
+    }
+
+    // Watchdog agent (spec §7.2) — spawned every N tasks for judgment-based review
+    if (cfg.watchdogInterval > 0 && tasksProcessed > 0 && tasksProcessed % cfg.watchdogInterval === 0) {
+      log("info", `Spawning watchdog review (every ${cfg.watchdogInterval} tasks)...`);
+      try {
+        const watchdogResult = await spawnWatchdog(db, { cwd: cfg.repoPath });
+        if (watchdogResult.success && watchdogResult.output) {
+          const wd = watchdogResult.output;
+          if (wd.status !== "healthy") {
+            log("warn", `[watchdog] Status: ${wd.status} — ${wd.summary}`);
+            for (const finding of wd.findings) {
+              const level = finding.severity === "critical" ? "error" : "warn";
+              log(level, `[watchdog] ${finding.description}`);
+              log("info", `[watchdog]   → ${finding.recommendation}`);
+            }
+          } else {
+            log("info", `[watchdog] Status: healthy — ${wd.summary}`);
+          }
+        }
+      } catch (err: any) {
+        log("warn", `[watchdog] Failed to run: ${err.message}`);
+      }
+    }
+
+    // Progress checkpoint (spec §8.3)
+    if (cfg.checkpointInterval > 0 && tasksProcessed > 0 && tasksProcessed % cfg.checkpointInterval === 0) {
+      const checkpointProgress = getTaskProgress(db);
+      const totalCost = getAllTasks(db).reduce((sum, t) => sum + t.cost_usd, 0);
+      const checkpoint: ProgressCheckpoint = {
+        tasksProcessed,
+        progress: checkpointProgress,
+        totalCost,
+        anomalyCount: anomalies.length,
+        elapsed_ms: Date.now() - orchestratorStartTime,
+      };
+      callbacks?.onCheckpoint?.(checkpoint);
+
+      // Default checkpoint logging
+      log("info", `--- Checkpoint (${tasksProcessed} tasks processed) ---`);
+      log("info", `  Done: ${checkpointProgress.done}/${checkpointProgress.total}, Failed: ${checkpointProgress.failed}, Cost: $${totalCost.toFixed(2)}`);
+      if (anomalies.length > 0) {
+        log("warn", `  Active anomalies: ${anomalies.length}`);
+      }
     }
 
     // Rotation check (spec §6.2): after N tasks, rotate for fresh context
