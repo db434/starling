@@ -70,6 +70,10 @@ export interface WorkerResult {
   cost_usd: number;
   /** Duration in milliseconds. */
   duration_ms: number;
+  /** Total input tokens consumed. */
+  input_tokens: number;
+  /** Total output tokens consumed. */
+  output_tokens: number;
   /** Session ID for potential resume. */
   session_id: string | null;
   /** Error subtype if the worker failed. */
@@ -334,6 +338,8 @@ export async function spawnWorker(
       raw_result: err.message ?? String(err),
       cost_usd: 0,
       duration_ms: 0,
+      input_tokens: 0,
+      output_tokens: 0,
       session_id: null,
       error_subtype: "sdk_exception",
     };
@@ -346,6 +352,8 @@ export async function spawnWorker(
       raw_result: null,
       cost_usd: 0,
       duration_ms: 0,
+      input_tokens: 0,
+      output_tokens: 0,
       session_id: null,
       error_subtype: "no_result",
     };
@@ -362,6 +370,8 @@ export async function spawnWorker(
         raw_result: successResult.result,
         cost_usd: successResult.total_cost_usd,
         duration_ms: successResult.duration_ms,
+        input_tokens: successResult.usage.input_tokens,
+        output_tokens: successResult.usage.output_tokens,
         session_id: successResult.session_id,
         error_subtype: "sdk_error",
       };
@@ -386,6 +396,8 @@ export async function spawnWorker(
       raw_result: successResult.result,
       cost_usd: successResult.total_cost_usd,
       duration_ms: successResult.duration_ms,
+      input_tokens: successResult.usage.input_tokens,
+      output_tokens: successResult.usage.output_tokens,
       session_id: successResult.session_id,
       error_subtype: null,
     };
@@ -399,6 +411,8 @@ export async function spawnWorker(
     raw_result: null,
     cost_usd: errorResult.total_cost_usd,
     duration_ms: errorResult.duration_ms,
+    input_tokens: errorResult.usage.input_tokens,
+    output_tokens: errorResult.usage.output_tokens,
     session_id: errorResult.session_id,
     error_subtype: errorResult.subtype,
   };

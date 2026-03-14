@@ -650,7 +650,7 @@ async function processTask(
   updateTaskMetrics(db, task.id, {
     cost_usd: result.cost_usd,
     duration_ms: duration,
-    tokens_used: 0, // TODO: extract from result.usage when available
+    tokens_used: result.input_tokens + result.output_tokens,
     assignee_agent_id: result.session_id,
   });
 
@@ -661,8 +661,8 @@ async function processTask(
     exit_code: result.success ? 0 : 1,
     verdict: result.output?.status ?? (result.success ? "completed" : "failed"),
     feedback: result.output?.error_message ?? result.error_subtype ?? null,
-    input_tokens: null,
-    output_tokens: null,
+    input_tokens: result.input_tokens,
+    output_tokens: result.output_tokens,
     cost_usd: result.cost_usd,
     duration_ms: duration,
   });
