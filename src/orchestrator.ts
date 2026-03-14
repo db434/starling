@@ -19,6 +19,7 @@ import {
   getTaskProgress,
   hasIncompleteTasksWithNoneReady,
   getAllTasks,
+  createTask,
 } from "./tasks.js";
 import { buildTaskContext, filterByTier } from "./context-builder.js";
 import { runVerification, formatVerificationFeedback } from "./verification.js";
@@ -37,6 +38,9 @@ import { trackWorker, installShutdownHandlers } from "./shutdown.js";
 import { resolveModel } from "./model-router.js";
 import { detectAnomalies } from "./anomaly.js";
 import { spawnWatchdog } from "./watchdog.js";
+import { decompose } from "./planner.js";
+import { insertDependency, checkHierarchyDepth } from "./dependencies.js";
+import fs from "fs";
 import path from "path";
 import type { Task } from "./types.js";
 import type { WorkerConfig } from "./worker.js";
@@ -453,6 +457,37 @@ export async function runOrchestrator(
   return "no_ready_tasks";
 }
 
+/** Estimate the number of files in a task's scope. */
+export function estimateScopeSize(repoPath: string, allowedPaths: string[] | null): number {
+  if (!allowedPaths || allowedPaths.length === 0) return 0; // No scope = can't estimate
+
+  let fileCount = 0;
+  for (const pattern of allowedPaths) {
+    const fullPath = path.join(repoPath, pattern);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.isDirectory()) {
+        const entries = fs.readdirSync(fullPath, { recursive: true });
+        fileCount += entries.filter((e) => {
+          try {
+            return fs.statSync(path.join(fullPath, String(e))).isFile();
+          } catch {
+            return false;
+          }
+        }).length;
+      } else if (stat.isFile()) {
+        fileCount++;
+      }
+    } catch {
+      // Path doesn't exist yet — that's fine
+    }
+  }
+  return fileCount;
+}
+
+/** Max files in scope before auto-decomposition triggers (spec §5.2). */
+const AUTO_DECOMPOSE_FILE_THRESHOLD = 50;
+
 /** Process a single task through the full lifecycle. */
 async function processTask(
   db: Database.Database,
@@ -461,6 +496,56 @@ async function processTask(
   log: (level: LogLevel, message: string) => void,
   knownFlaky: Set<string> = new Set(),
 ): Promise<void> {
+  // Check if task scope is too large and should be auto-decomposed (spec §5.2)
+  const scopeSize = estimateScopeSize(cfg.repoPath, task.allowed_paths);
+  if (scopeSize > AUTO_DECOMPOSE_FILE_THRESHOLD) {
+    // Check hierarchy depth — don't decompose if already at max depth
+    const depthCheck = checkHierarchyDepth(db, task.id);
+    if (depthCheck.ok) {
+      log("info", `Task "${task.title}" has ${scopeSize} files in scope (>${AUTO_DECOMPOSE_FILE_THRESHOLD}) — auto-decomposing`);
+      const planResult = await decompose(
+        `Break down this task: ${task.title}\n\n${task.description ?? ""}`,
+        { cwd: cfg.repoPath, model: cfg.model ?? "claude-opus-4-6", maxBudgetUsd: 1.0 },
+      );
+
+      if (planResult.success && planResult.tasks.length > 1) {
+        // Create subtasks as children of this task
+        const subtaskIds: string[] = [];
+        for (const planned of planResult.tasks) {
+          const subtask = createTask(db, {
+            parent_id: task.id,
+            title: planned.title,
+            description: planned.description,
+            acceptance_criteria: planned.acceptance_criteria,
+            priority: planned.priority,
+            allowed_paths: planned.allowed_paths,
+          });
+          subtaskIds.push(subtask.id);
+          log("info", `  Created subtask: ${subtask.title} [${subtask.id.slice(0, 8)}]`);
+        }
+
+        // Set up dependencies between subtasks
+        for (let i = 0; i < planResult.tasks.length; i++) {
+          for (const depIdx of planResult.tasks[i].depends_on) {
+            if (depIdx >= 0 && depIdx < subtaskIds.length) {
+              insertDependency(db, subtaskIds[i], subtaskIds[depIdx]);
+            }
+          }
+        }
+
+        // Parent task blocks until all subtasks done — mark as blocked
+        updateTaskStatus(db, task.id, "ready"); // stay ready, will be re-evaluated
+        // Actually we should mark it as blocked/pending since it now has children
+        // But for now, skip this task — subtasks will be picked up next iteration
+        log("info", `  Decomposed into ${subtaskIds.length} subtasks. Parent task will complete when subtasks finish.`);
+        updateTaskStatus(db, task.id, "blocked");
+        return;
+      }
+      // If decomposition failed, fall through and attempt the task directly
+      log("warn", `Auto-decomposition failed — attempting task directly`);
+    }
+  }
+
   // Transition: ready -> in_progress
   updateTaskStatus(db, task.id, "in_progress");
   incrementAttempt(db, task.id);
