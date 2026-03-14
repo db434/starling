@@ -7,6 +7,7 @@ import {
   detectTechStack,
   detectVerificationCommands,
   filterByTier,
+  generateRepoMap,
 } from "../context-builder.js";
 import type { Task } from "../types.js";
 
@@ -261,5 +262,66 @@ describe("buildTaskContext", () => {
     expect(ctx.scope.relevant_test_files).toContain(
       "src/__tests__/auth.test.ts",
     );
+  });
+
+  it("includes repo map in context", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({ scripts: {} }),
+    );
+    const srcDir = path.join(tmpDir, "src");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, "index.ts"), "export {}");
+
+    const task = makeTask();
+    const ctx = buildTaskContext(task, tmpDir);
+
+    expect(ctx.context.repo_map).not.toBeNull();
+    expect(ctx.context.repo_map).toContain("src/");
+  });
+});
+
+describe("generateRepoMap", () => {
+  it("generates a tree of directories and files", () => {
+    fs.mkdirSync(path.join(tmpDir, "src", "auth"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "src", "db"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "src", "auth", "handler.ts"), "");
+    fs.writeFileSync(path.join(tmpDir, "src", "db", "schema.ts"), "");
+    fs.writeFileSync(path.join(tmpDir, "package.json"), "{}");
+
+    const map = generateRepoMap(tmpDir);
+    expect(map).not.toBeNull();
+    expect(map).toContain("src/");
+    expect(map).toContain("auth/");
+    expect(map).toContain("handler.ts");
+    expect(map).toContain("package.json");
+  });
+
+  it("ignores node_modules and .git", () => {
+    fs.mkdirSync(path.join(tmpDir, "node_modules", "foo"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".git", "objects"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "src", "index.ts"), "");
+
+    const map = generateRepoMap(tmpDir);
+    expect(map).toContain("src/");
+    expect(map).not.toContain("node_modules");
+    expect(map).not.toContain(".git");
+  });
+
+  it("returns null for empty directories", () => {
+    const map = generateRepoMap(tmpDir);
+    expect(map).toBeNull();
+  });
+
+  it("respects maxDepth", () => {
+    fs.mkdirSync(path.join(tmpDir, "a", "b", "c", "d"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "a", "b", "c", "d", "deep.ts"), "");
+
+    const shallow = generateRepoMap(tmpDir, 2);
+    expect(shallow).toContain("a/");
+    expect(shallow).toContain("b/");
+    // c/ should not appear at depth 2
+    expect(shallow).not.toContain("deep.ts");
   });
 });

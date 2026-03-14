@@ -157,6 +157,14 @@ export function buildWorkerPrompt(ctx: TaskContext): string {
     }
   }
 
+  // Repo map — high-level file tree for architectural context
+  if (ctx.context.repo_map) {
+    sections.push("## Repository Structure");
+    sections.push("```");
+    sections.push(ctx.context.repo_map);
+    sections.push("```");
+  }
+
   // Prior feedback
   if (ctx.context.prior_feedback) {
     sections.push("## Feedback from Previous Attempt");

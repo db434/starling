@@ -38,6 +38,7 @@ export {
   buildTaskContext,
   detectTechStack,
   detectVerificationCommands,
+  generateRepoMap,
 } from "./context-builder.js";
 export type { TaskContext, VerificationCommand, VerificationTier } from "./context-builder.js";
 export { filterByTier } from "./context-builder.js";

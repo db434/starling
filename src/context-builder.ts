@@ -26,6 +26,7 @@ export interface TaskContext {
     tech_stack: string[];
     project_conventions: string | null;
     prior_feedback: string | null;
+    repo_map: string | null;
   };
 }
 
@@ -237,6 +238,91 @@ function readProjectConventions(repoPath: string): string | null {
   }
 }
 
+/**
+ * Generate a high-level repo map — a tree of source directories and key files.
+ * Gives workers architectural context without overwhelming them with details.
+ * Spec §4.3, §8.4: "Repo map cached and included in worker context."
+ */
+export function generateRepoMap(repoPath: string, maxDepth: number = 3): string | null {
+  try {
+    const lines: string[] = [];
+    buildTree(repoPath, repoPath, 0, maxDepth, lines);
+    return lines.length > 0 ? lines.join("\n") : null;
+  } catch {
+    return null;
+  }
+}
+
+const IGNORED_DIRS = new Set([
+  "node_modules", ".git", ".conductor", "dist", "build", "coverage",
+  ".next", ".nuxt", ".cache", "__pycache__", ".venv", "venv",
+]);
+
+const SOURCE_EXTENSIONS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".java",
+  ".vue", ".svelte", ".css", ".scss", ".sql", ".graphql", ".proto",
+]);
+
+function buildTree(
+  rootPath: string,
+  currentPath: string,
+  depth: number,
+  maxDepth: number,
+  lines: string[],
+): void {
+  if (depth >= maxDepth) return;
+
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(currentPath);
+  } catch {
+    return;
+  }
+
+  const indent = "  ".repeat(depth);
+  const dirs: string[] = [];
+  const files: string[] = [];
+
+  for (const entry of entries) {
+    if (entry.startsWith(".") && depth === 0 && entry !== ".github") continue;
+    if (IGNORED_DIRS.has(entry)) continue;
+
+    const fullPath = path.join(currentPath, entry);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.isDirectory()) {
+        dirs.push(entry);
+      } else if (stat.isFile()) {
+        const ext = path.extname(entry);
+        // At root level, show config files. At deeper levels, only source files
+        if (depth === 0 || SOURCE_EXTENSIONS.has(ext)) {
+          files.push(entry);
+        }
+      }
+    } catch {
+      // Skip inaccessible
+    }
+  }
+
+  dirs.sort();
+  files.sort();
+
+  for (const dir of dirs) {
+    lines.push(`${indent}${dir}/`);
+    buildTree(rootPath, path.join(currentPath, dir), depth + 1, maxDepth, lines);
+  }
+
+  // Only show files at depth 0 (root config) and leaf directories
+  if (depth === 0 || files.length <= 15) {
+    for (const file of files) {
+      lines.push(`${indent}${file}`);
+    }
+  } else if (files.length > 15) {
+    // Too many files — just show count
+    lines.push(`${indent}(${files.length} files)`);
+  }
+}
+
 /** Default constraints applied to every worker. */
 const DEFAULT_MUST_NOT = [
   "Refactor code outside the allowed paths",
@@ -275,6 +361,7 @@ export function buildTaskContext(
       tech_stack: detectTechStack(repoPath),
       project_conventions: readProjectConventions(repoPath),
       prior_feedback: priorFeedback ?? null,
+      repo_map: generateRepoMap(repoPath),
     },
   };
 }
