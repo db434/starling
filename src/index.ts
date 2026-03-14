@@ -88,7 +88,10 @@ export type {
   ReviewConfig,
   ReviewIssue,
 } from "./review.js";
+export { decompose, buildPlannerPrompt, PLAN_OUTPUT_SCHEMA } from "./planner.js";
+export type { PlannedTask, PlanResult, PlannerConfig } from "./planner.js";
 export { selectModelTier, resolveModel, DEFAULT_MODELS } from "./model-router.js";
 export type { ModelTier, ModelConfig } from "./model-router.js";
 export { runOrchestrator } from "./orchestrator.js";
 export type { OrchestratorConfig, OrchestratorCallbacks } from "./orchestrator.js";
+export { generateClaudeMd, initClaudeMd } from "./claudemd.js";

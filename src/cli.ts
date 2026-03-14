@@ -10,9 +10,11 @@ import fs from "fs";
 import path from "path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./db/schema.js";
-import { createTask, getTask } from "./tasks.js";
+import { createTask, getTask, getAllTasks, getTaskLogs, getTaskProgress } from "./tasks.js";
 import { insertDependency } from "./dependencies.js";
 import { runOrchestrator } from "./orchestrator.js";
+import { decompose } from "./planner.js";
+import { initClaudeMd } from "./claudemd.js";
 import type { CreateTaskInput, Task } from "./types.js";
 
 interface TaskFileEntry {
@@ -29,13 +31,16 @@ function usage(): never {
   console.log(`
 Conductor — Agent orchestrator for coding projects
 
-Usage:
-  conductor run <repo-path> --tasks <task-file.json> [options]
+Commands:
+  conductor run <repo-path> --tasks <file> [options]
+  conductor plan <repo-path> --goal <description> [options]
+  conductor status <repo-path> [--db <path>] [--verbose]
+  conductor init <repo-path> [--force]
 
-Options:
+Run Options:
   --tasks <file>       JSON file with task definitions (required)
   --db <path>          SQLite database path (default: <repo>/.conductor/conductor.db)
-  --model <model>      Worker model (default: claude-sonnet-4-6)
+  --model <model>      Worker model (default: auto-routed by task complexity)
   --budget <usd>       Max budget per task in USD (default: 5.0)
   --max-turns <n>      Max turns per worker (default: 100)
   --max-iterations <n> Max orchestrator iterations (default: 50)
@@ -44,17 +49,12 @@ Options:
   --no-review          Skip LLM review before merge
   --concurrency <n>    Max parallel workers (default: 1)
 
-Task file format (JSON array):
-  [
-    {
-      "title": "Task title",
-      "description": "What to do",
-      "acceptance_criteria": ["criterion 1", "criterion 2"],
-      "priority": "important",
-      "allowed_paths": ["src/auth/"],
-      "depends_on": [0]  // index of task this depends on
-    }
-  ]
+Plan Options:
+  --goal <description> High-level goal to decompose (required)
+  --output <file>      Output file for generated tasks (default: stdout)
+  --model <model>      Planner model (default: claude-opus-4-6)
+  --budget <usd>       Max budget for planning (default: 2.0)
+  --run                Immediately run the generated tasks after planning
 `);
   process.exit(1);
 }
@@ -212,34 +212,131 @@ function printSummary(db: Database.Database, taskIds: string[], totalDuration: n
   console.log("=".repeat(70));
 }
 
-async function main(): Promise<void> {
-  const opts = parseArgs(process.argv);
+async function runPlan(argv: string[]): Promise<void> {
+  const args = argv.slice(2); // skip "plan" and <repo-path>
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
 
-  // Validate inputs
-  if (!fs.existsSync(opts.repoPath)) {
-    console.error(`Error: Repository path does not exist: ${opts.repoPath}`);
+  const repoPath = path.resolve(args[1]);
+  let goal = "";
+  let outputFile = "";
+  let model = "claude-opus-4-6";
+  let budget = 2.0;
+  let runAfter = false;
+
+  for (let i = 2; i < args.length; i++) {
+    switch (args[i]) {
+      case "--goal": goal = args[++i]; break;
+      case "--output": outputFile = args[++i]; break;
+      case "--model": model = args[++i]; break;
+      case "--budget": budget = parseFloat(args[++i]); break;
+      case "--run": runAfter = true; break;
+      default:
+        console.error(`Unknown plan option: ${args[i]}`);
+        usage();
+    }
+  }
+
+  if (!goal) {
+    console.error("Error: --goal <description> is required");
+    usage();
+  }
+
+  if (!fs.existsSync(repoPath)) {
+    console.error(`Error: Repository path does not exist: ${repoPath}`);
     process.exit(1);
   }
-  if (!fs.existsSync(opts.tasksFile)) {
-    console.error(`Error: Tasks file does not exist: ${opts.tasksFile}`);
+
+  console.log(`[conductor] Planning tasks for: ${repoPath}`);
+  console.log(`[conductor] Goal: ${goal.slice(0, 100)}${goal.length > 100 ? "..." : ""}`);
+  console.log(`[conductor] Model: ${model}`);
+  console.log(`[conductor] Budget: $${budget}`);
+  console.log();
+
+  const result = await decompose(goal, { cwd: repoPath, model, maxBudgetUsd: budget });
+
+  if (!result.success) {
+    console.error(`[conductor] Planning failed: ${result.raw_result?.slice(0, 500) ?? "unknown error"}`);
     process.exit(1);
   }
+
+  console.log(`[conductor] Decomposed into ${result.tasks.length} tasks ($${result.cost_usd.toFixed(2)}, ${formatDuration(result.duration_ms)})`);
+  if (result.reasoning) {
+    console.log(`[conductor] Strategy: ${result.reasoning}`);
+  }
+  console.log();
+
+  // Display tasks
+  for (let i = 0; i < result.tasks.length; i++) {
+    const t = result.tasks[i];
+    const deps = t.depends_on.length > 0 ? ` (depends on: ${t.depends_on.join(", ")})` : "";
+    console.log(`  ${i}. [${t.priority}] ${t.title}${deps}`);
+    console.log(`     ${t.description.slice(0, 120)}${t.description.length > 120 ? "..." : ""}`);
+    console.log(`     Scope: ${t.allowed_paths.join(", ")}`);
+    console.log(`     Criteria: ${t.acceptance_criteria.length}`);
+    console.log();
+  }
+
+  // Save to file
+  const tasksJson = JSON.stringify(result.tasks, null, 2);
+  if (outputFile) {
+    fs.writeFileSync(outputFile, tasksJson);
+    console.log(`[conductor] Tasks written to: ${outputFile}`);
+  } else if (!runAfter) {
+    // Print to stdout if not running immediately
+    console.log("--- Generated tasks.json ---");
+    console.log(tasksJson);
+  }
+
+  // If --run, immediately execute
+  if (runAfter) {
+    const tmpFile = path.join(repoPath, ".conductor", "planned-tasks.json");
+    fs.mkdirSync(path.dirname(tmpFile), { recursive: true });
+    fs.writeFileSync(tmpFile, tasksJson);
+    console.log(`[conductor] Running planned tasks...`);
+    console.log();
+    // Re-invoke as run command
+    await runCommand(repoPath, tmpFile, {});
+  }
+}
+
+async function runCommand(
+  repoPath: string,
+  tasksFile: string,
+  overrides: {
+    dbPath?: string;
+    model?: string;
+    budget?: number;
+    maxTurns?: number;
+    maxIterations?: number;
+    runRecovery?: boolean;
+    enforceScope?: boolean;
+    runReview?: boolean;
+    concurrency?: number;
+  },
+): Promise<void> {
+  const dbPath = overrides.dbPath ?? path.join(repoPath, ".conductor", "conductor.db");
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
   // Read tasks
-  const tasksJson = JSON.parse(fs.readFileSync(opts.tasksFile, "utf-8")) as TaskFileEntry[];
+  const tasksJson = JSON.parse(fs.readFileSync(tasksFile, "utf-8")) as TaskFileEntry[];
   if (!Array.isArray(tasksJson) || tasksJson.length === 0) {
     console.error("Error: Tasks file must contain a non-empty JSON array");
     process.exit(1);
   }
 
-  // Open database
-  const db = openDatabase(opts.dbPath);
+  const db = openDatabase(dbPath);
 
-  console.log(`[conductor] Repository: ${opts.repoPath}`);
-  console.log(`[conductor] Database: ${opts.dbPath}`);
+  const model = overrides.model ?? "claude-sonnet-4-6";
+  const budget = overrides.budget ?? 5.0;
+
+  console.log(`[conductor] Repository: ${repoPath}`);
+  console.log(`[conductor] Database: ${dbPath}`);
   console.log(`[conductor] Tasks: ${tasksJson.length}`);
-  console.log(`[conductor] Model: ${opts.model}`);
-  console.log(`[conductor] Budget per task: $${opts.budget}`);
+  console.log(`[conductor] Model: ${model}`);
+  console.log(`[conductor] Budget per task: $${budget}`);
   console.log();
 
   // Create tasks in the database
@@ -275,23 +372,172 @@ async function main(): Promise<void> {
   // Run orchestrator
   const startTime = Date.now();
   await runOrchestrator(db, {
-    repoPath: opts.repoPath,
+    repoPath,
+    dbPath,
+    model,
+    maxBudgetPerTask: budget,
+    maxTurnsPerTask: overrides.maxTurns ?? 100,
+    maxIterations: overrides.maxIterations ?? 50,
+    runRecovery: overrides.runRecovery ?? true,
+    enforceScope: overrides.enforceScope ?? true,
+    runReview: overrides.runReview ?? true,
+    maxConcurrency: overrides.concurrency ?? 1,
+  });
+  const totalDuration = Date.now() - startTime;
+
+  printSummary(db, createdIds, totalDuration);
+  db.close();
+}
+
+async function runStatus(argv: string[]): Promise<void> {
+  const args = argv.slice(2);
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
+
+  const repoPath = path.resolve(args[1]);
+  let dbPath = "";
+  let verbose = false;
+
+  for (let i = 2; i < args.length; i++) {
+    switch (args[i]) {
+      case "--db": dbPath = args[++i]; break;
+      case "--verbose": case "-v": verbose = true; break;
+    }
+  }
+
+  if (!dbPath) {
+    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+  }
+
+  if (!fs.existsSync(dbPath)) {
+    console.error(`No conductor database found at ${dbPath}`);
+    console.error("Run 'conductor run' first to create the database.");
+    process.exit(1);
+  }
+
+  const db = openDatabase(dbPath);
+  const tasks = getAllTasks(db);
+  const progress = getTaskProgress(db);
+
+  console.log(`[conductor] Status for: ${repoPath}`);
+  console.log(`[conductor] Database: ${dbPath}`);
+  console.log();
+
+  // Progress bar
+  const barWidth = 40;
+  const doneRatio = progress.total > 0 ? progress.done / progress.total : 0;
+  const filled = Math.round(doneRatio * barWidth);
+  const bar = "#".repeat(filled) + "-".repeat(barWidth - filled);
+  console.log(`  Progress: [${bar}] ${progress.done}/${progress.total}`);
+  console.log(`  Done: ${progress.done}  Failed: ${progress.failed}  Blocked: ${progress.blocked}  Pending: ${progress.pending}  In-flight: ${progress.in_progress}`);
+  console.log();
+
+  // Task list
+  let totalCost = 0;
+  let totalDuration = 0;
+
+  for (const task of tasks) {
+    const icon = statusIcon(task.status);
+    const cost = task.cost_usd > 0 ? `$${task.cost_usd.toFixed(2)}` : "";
+    const dur = task.duration_ms > 0 ? formatDuration(task.duration_ms) : "";
+    const attempts = task.attempt_count > 1 ? ` (${task.attempt_count} attempts)` : "";
+    console.log(`  ${icon} ${task.title}  ${dur}  ${cost}${attempts}`);
+
+    if (task.error_summary && task.status !== "done") {
+      console.log(`         ${task.error_summary.slice(0, 120)}`);
+    }
+
+    if (verbose) {
+      const logs = getTaskLogs(db, task.id);
+      for (const log of logs) {
+        const logCost = log.cost_usd ? ` $${log.cost_usd.toFixed(2)}` : "";
+        const logDur = log.duration_ms ? ` ${formatDuration(log.duration_ms)}` : "";
+        console.log(`         [${log.stage}] attempt ${log.attempt}: ${log.verdict ?? "?"}${logDur}${logCost}`);
+        if (log.feedback) {
+          console.log(`           ${log.feedback.slice(0, 150)}`);
+        }
+      }
+    }
+
+    totalCost += task.cost_usd;
+    totalDuration += task.duration_ms;
+  }
+
+  console.log();
+  console.log(`  Total cost: $${totalCost.toFixed(2)}  Total worker time: ${formatDuration(totalDuration)}`);
+
+  db.close();
+}
+
+function runInit(argv: string[]): void {
+  const args = argv.slice(2);
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
+
+  const repoPath = path.resolve(args[1]);
+  const force = args.includes("--force");
+
+  if (!fs.existsSync(repoPath)) {
+    console.error(`Error: Repository path does not exist: ${repoPath}`);
+    process.exit(1);
+  }
+
+  const result = initClaudeMd(repoPath, force);
+  if (result) {
+    console.log(`[conductor] Generated CLAUDE.md at: ${result}`);
+  } else {
+    console.log("[conductor] CLAUDE.md already exists. Use --force to overwrite.");
+  }
+}
+
+async function main(): Promise<void> {
+  const command = process.argv[2];
+
+  if (command === "plan") {
+    await runPlan(process.argv);
+    return;
+  }
+
+  if (command === "status") {
+    await runStatus(process.argv);
+    return;
+  }
+
+  if (command === "init") {
+    runInit(process.argv);
+    return;
+  }
+
+  if (command !== "run") {
+    usage();
+  }
+
+  const opts = parseArgs(process.argv);
+
+  if (!fs.existsSync(opts.repoPath)) {
+    console.error(`Error: Repository path does not exist: ${opts.repoPath}`);
+    process.exit(1);
+  }
+  if (!fs.existsSync(opts.tasksFile)) {
+    console.error(`Error: Tasks file does not exist: ${opts.tasksFile}`);
+    process.exit(1);
+  }
+
+  await runCommand(opts.repoPath, opts.tasksFile, {
     dbPath: opts.dbPath,
     model: opts.model,
-    maxBudgetPerTask: opts.budget,
-    maxTurnsPerTask: opts.maxTurns,
+    budget: opts.budget,
+    maxTurns: opts.maxTurns,
     maxIterations: opts.maxIterations,
     runRecovery: opts.runRecovery,
     enforceScope: opts.enforceScope,
     runReview: opts.runReview,
-    maxConcurrency: opts.concurrency,
+    concurrency: opts.concurrency,
   });
-  const totalDuration = Date.now() - startTime;
-
-  // Print summary
-  printSummary(db, createdIds, totalDuration);
-
-  db.close();
 }
 
 main().catch((err) => {

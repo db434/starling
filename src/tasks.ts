@@ -152,6 +152,17 @@ export function getTaskChildren(
   return rows.map(rowToTask);
 }
 
+export function getAllTasks(db: Database.Database): Task[] {
+  const rows = db.prepare("SELECT * FROM tasks ORDER BY created_at ASC").all();
+  return rows.map(rowToTask);
+}
+
+export function getTaskLogs(db: Database.Database, taskId: string): TaskLog[] {
+  return db
+    .prepare("SELECT * FROM task_logs WHERE task_id = ? ORDER BY created_at ASC")
+    .all(taskId) as TaskLog[];
+}
+
 export function getTaskProgress(
   db: Database.Database,
   parentId?: string,
