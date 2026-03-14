@@ -149,3 +149,24 @@ export {
   issuesToTaskEntries,
 } from "./github.js";
 export type { PRInfo, GitHubIssue } from "./github.js";
+export {
+  createExperiment,
+  getExperiment,
+  listExperiments,
+  updateExperimentMetrics,
+  updateExperimentOutcome,
+  computeBaseline,
+  getBaseline,
+  compareMetrics,
+  evaluateExperiment,
+  shouldAbortSelfImprovement,
+  getExperimentResults,
+} from "./experiments.js";
+export type {
+  Experiment,
+  CreateExperimentInput,
+  ExperimentOutcome,
+  MetricKey,
+  BaselineMetrics,
+  ComparisonResult,
+} from "./experiments.js";
