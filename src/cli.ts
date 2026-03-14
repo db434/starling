@@ -10,7 +10,7 @@ import fs from "fs";
 import path from "path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./db/schema.js";
-import { createTask, getTask, getAllTasks, getTaskLogs, getTaskProgress, updateTaskStatus, promotePendingToReady } from "./tasks.js";
+import { createTask, getTask, getAllTasks, getTaskLogs, getTaskProgress, updateTaskStatus, updateMaxAttempts, promotePendingToReady } from "./tasks.js";
 import { insertDependency } from "./dependencies.js";
 import { runOrchestrator } from "./orchestrator.js";
 import { decompose } from "./planner.js";
@@ -56,6 +56,9 @@ Run Options:
   --no-review          Skip LLM review before merge
   --concurrency <n>    Max parallel workers (default: 1)
   --detect-flaky       Run flaky test detection during baseline (slower startup)
+
+Resume Options:
+  --extra-retries <n>  Add N extra retries to exhausted tasks (default: 0)
 
 Plan Options:
   --goal <description> High-level goal to decompose (required)
@@ -573,6 +576,7 @@ async function runResume(argv: string[]): Promise<void> {
   let runReview = true;
   let concurrency = 1;
   let detectFlaky = false;
+  let extraRetries = 0;
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
@@ -585,6 +589,7 @@ async function runResume(argv: string[]): Promise<void> {
       case "--no-review": runReview = false; break;
       case "--concurrency": concurrency = parseInt(args[++i], 10); break;
       case "--detect-flaky": detectFlaky = true; break;
+      case "--extra-retries": extraRetries = parseInt(args[++i], 10); break;
     }
   }
 
@@ -620,6 +625,11 @@ async function runResume(argv: string[]): Promise<void> {
     if (task.attempt_count < task.max_attempts) {
       updateTaskStatus(db, task.id, "pending");
       console.log(`  Re-queued: ${task.title} (${task.attempt_count}/${task.max_attempts} attempts used)`);
+    } else if (extraRetries > 0) {
+      const newMax = task.max_attempts + extraRetries;
+      updateMaxAttempts(db, task.id, newMax);
+      updateTaskStatus(db, task.id, "pending");
+      console.log(`  Re-queued: ${task.title} (${task.attempt_count}/${newMax} attempts — added ${extraRetries} extra retries)`);
     } else {
       console.log(`  Exhausted: ${task.title} (${task.max_attempts}/${task.max_attempts} attempts — cannot retry)`);
     }

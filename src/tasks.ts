@@ -120,6 +120,16 @@ export function updateTaskMetrics(
   db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...values);
 }
 
+export function updateMaxAttempts(
+  db: Database.Database,
+  id: string,
+  maxAttempts: number,
+): void {
+  db.prepare(
+    "UPDATE tasks SET max_attempts = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+  ).run(maxAttempts, id);
+}
+
 export function getReadyTasks(db: Database.Database): Task[] {
   const rows = db
     .prepare(

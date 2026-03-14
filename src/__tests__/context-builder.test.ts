@@ -6,6 +6,7 @@ import {
   buildTaskContext,
   detectTechStack,
   detectVerificationCommands,
+  filterByTier,
 } from "../context-builder.js";
 import type { Task } from "../types.js";
 
@@ -118,6 +119,55 @@ describe("detectVerificationCommands", () => {
 
   it("returns empty for missing package.json", () => {
     expect(detectVerificationCommands(tmpDir)).toEqual([]);
+  });
+
+  it("assigns correct tiers to commands", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({
+        scripts: {
+          build: "tsc",
+          typecheck: "tsc --noEmit",
+          lint: "eslint .",
+          test: "vitest run",
+        },
+      }),
+    );
+    const commands = detectVerificationCommands(tmpDir);
+    const buildCmd = commands.find((c) => c.name === "build");
+    const typecheckCmd = commands.find((c) => c.name === "typecheck");
+    const lintCmd = commands.find((c) => c.name === "lint");
+    const testCmd = commands.find((c) => c.name === "test");
+
+    expect(buildCmd!.tier).toBe("full");
+    expect(typecheckCmd!.tier).toBe("fast");
+    expect(lintCmd!.tier).toBe("fast");
+    expect(testCmd!.tier).toBe("full");
+  });
+});
+
+describe("filterByTier", () => {
+  it("returns only fast commands for fast tier", () => {
+    const commands = [
+      { name: "typecheck", command: "npm", args: ["run", "typecheck"], tier: "fast" as const },
+      { name: "lint", command: "npm", args: ["run", "lint"], tier: "fast" as const },
+      { name: "build", command: "npm", args: ["run", "build"], tier: "full" as const },
+      { name: "test", command: "npm", args: ["test"], tier: "full" as const },
+    ];
+
+    const fast = filterByTier(commands, "fast");
+    expect(fast).toHaveLength(2);
+    expect(fast.map((c) => c.name)).toEqual(["typecheck", "lint"]);
+  });
+
+  it("returns all commands for full tier", () => {
+    const commands = [
+      { name: "typecheck", command: "npm", args: ["run", "typecheck"], tier: "fast" as const },
+      { name: "build", command: "npm", args: ["run", "build"], tier: "full" as const },
+    ];
+
+    const full = filterByTier(commands, "full");
+    expect(full).toHaveLength(2);
   });
 });
 

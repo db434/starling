@@ -19,7 +19,7 @@ import {
   getTaskProgress,
   hasIncompleteTasksWithNoneReady,
 } from "./tasks.js";
-import { buildTaskContext } from "./context-builder.js";
+import { buildTaskContext, filterByTier } from "./context-builder.js";
 import { runVerification, formatVerificationFeedback } from "./verification.js";
 import { detectVerificationCommands } from "./context-builder.js";
 import { spawnWorker } from "./worker.js";
@@ -451,49 +451,78 @@ async function processTask(
     return;
   }
 
-  // Run verification in the worktree
-  log("info", "Running verification...");
+  // Fast verification (typecheck + lint only) — catches obvious errors quickly
   const verifyCommands = detectVerificationCommands(worktree.path);
-  if (verifyCommands.length > 0) {
-    const verification = await runVerification(verifyCommands, worktree.path);
+  const fastCommands = filterByTier(verifyCommands, "fast");
+
+  if (fastCommands.length > 0) {
+    log("info", "Running fast verification (typecheck + lint)...");
+    const fastResult = await runVerification(fastCommands, worktree.path);
 
     addTaskLog(db, {
       task_id: task.id,
-      stage: "verify",
+      stage: "verify-fast",
       attempt: task.attempt_count + 1,
-      exit_code: verification.passed ? 0 : 1,
-      verdict: verification.passed ? "pass" : "fail",
-      feedback: verification.passed ? null : formatVerificationFeedback(verification),
+      exit_code: fastResult.passed ? 0 : 1,
+      verdict: fastResult.passed ? "pass" : "fail",
+      feedback: fastResult.passed ? null : formatVerificationFeedback(fastResult),
       input_tokens: null,
       output_tokens: null,
       cost_usd: null,
-      duration_ms: verification.duration_ms,
+      duration_ms: fastResult.duration_ms,
     });
 
-    if (!verification.passed) {
+    if (!fastResult.passed) {
+      const feedback = formatVerificationFeedback(fastResult);
+      log("warn", `Fast verification failed:\n${feedback.slice(0, 500)}`);
+      handleWorkerFailure(db, task, feedback, log);
+      return;
+    }
+    log("info", `Fast verification passed (${formatDurationShort(fastResult.duration_ms)})`);
+  }
+
+  // Full verification (build + test) — comprehensive check before review
+  if (verifyCommands.length > fastCommands.length) {
+    log("info", "Running full verification (build + test)...");
+    const fullResult = await runVerification(verifyCommands, worktree.path);
+
+    addTaskLog(db, {
+      task_id: task.id,
+      stage: "verify-full",
+      attempt: task.attempt_count + 1,
+      exit_code: fullResult.passed ? 0 : 1,
+      verdict: fullResult.passed ? "pass" : "fail",
+      feedback: fullResult.passed ? null : formatVerificationFeedback(fullResult),
+      input_tokens: null,
+      output_tokens: null,
+      cost_usd: null,
+      duration_ms: fullResult.duration_ms,
+    });
+
+    if (!fullResult.passed) {
       // Check if failures are only from known flaky tests
       if (knownFlaky.size > 0) {
-        const testStep = verification.steps.find((s) => s.name === "test" && !s.passed);
+        const testStep = fullResult.steps.find((s) => s.name === "test" && !s.passed);
         if (testStep && isOnlyFlakyFailures(testStep.stdout + "\n" + testStep.stderr, knownFlaky)) {
-          log("warn", "Verification failures are all from known flaky tests — proceeding");
+          log("warn", "Full verification failures are all from known flaky tests — proceeding");
         } else {
-          const feedback = formatVerificationFeedback(verification);
-          log("warn", `Verification failed:\n${feedback.slice(0, 500)}`);
+          const feedback = formatVerificationFeedback(fullResult);
+          log("warn", `Full verification failed:\n${feedback.slice(0, 500)}`);
           handleWorkerFailure(db, task, feedback, log);
           return;
         }
       } else {
-        const feedback = formatVerificationFeedback(verification);
-        log("warn", `Verification failed:\n${feedback.slice(0, 500)}`);
+        const feedback = formatVerificationFeedback(fullResult);
+        log("warn", `Full verification failed:\n${feedback.slice(0, 500)}`);
         handleWorkerFailure(db, task, feedback, log);
         return;
       }
     }
+    log("info", `Full verification passed (${formatDurationShort(fullResult.duration_ms)})`);
   }
 
   // Transition: in_progress -> in_review
   updateTaskStatus(db, task.id, "in_review");
-  log("info", "Verification passed.");
 
   // Run LLM review
   if (cfg.runReview) {

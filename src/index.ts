@@ -5,6 +5,7 @@ export {
   updateTaskStatus,
   incrementAttempt,
   updateTaskMetrics,
+  updateMaxAttempts,
   getReadyTasks,
   promotePendingToReady,
   getTaskChildren,
@@ -38,7 +39,8 @@ export {
   detectTechStack,
   detectVerificationCommands,
 } from "./context-builder.js";
-export type { TaskContext, VerificationCommand } from "./context-builder.js";
+export type { TaskContext, VerificationCommand, VerificationTier } from "./context-builder.js";
+export { filterByTier } from "./context-builder.js";
 export {
   runVerification,
   formatVerificationFeedback,

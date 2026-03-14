@@ -29,10 +29,14 @@ export interface TaskContext {
   };
 }
 
+export type VerificationTier = "fast" | "full";
+
 export interface VerificationCommand {
   name: string;
   command: string;
   args: string[];
+  /** Which tier this command belongs to. "fast" = typecheck/lint, "full" = build/test. */
+  tier: VerificationTier;
 }
 
 interface PackageInfo {
@@ -110,26 +114,35 @@ export function detectVerificationCommands(
 
   // Order matters: build first, then typecheck, then lint, then test
   if (scripts.build) {
-    commands.push({ name: "build", command: "npm", args: ["run", "build"] });
+    commands.push({ name: "build", command: "npm", args: ["run", "build"], tier: "full" });
   }
   if (scripts.lint || scripts.typecheck) {
-    // If there's a separate typecheck script, use it; otherwise lint often includes it
     if (scripts.typecheck) {
       commands.push({
         name: "typecheck",
         command: "npm",
         args: ["run", "typecheck"],
+        tier: "fast",
       });
     }
     if (scripts.lint) {
-      commands.push({ name: "lint", command: "npm", args: ["run", "lint"] });
+      commands.push({ name: "lint", command: "npm", args: ["run", "lint"], tier: "fast" });
     }
   }
   if (scripts.test) {
-    commands.push({ name: "test", command: "npm", args: ["test"] });
+    commands.push({ name: "test", command: "npm", args: ["test"], tier: "full" });
   }
 
   return commands;
+}
+
+/** Filter commands by tier. "fast" returns only fast commands. "full" returns all. */
+export function filterByTier(
+  commands: VerificationCommand[],
+  tier: VerificationTier,
+): VerificationCommand[] {
+  if (tier === "full") return commands;
+  return commands.filter((c) => c.tier === "fast");
 }
 
 /** Find files matching allowed_paths patterns in the repo. */
