@@ -88,5 +88,7 @@ export type {
   ReviewConfig,
   ReviewIssue,
 } from "./review.js";
+export { selectModelTier, resolveModel, DEFAULT_MODELS } from "./model-router.js";
+export type { ModelTier, ModelConfig } from "./model-router.js";
 export { runOrchestrator } from "./orchestrator.js";
 export type { OrchestratorConfig, OrchestratorCallbacks } from "./orchestrator.js";

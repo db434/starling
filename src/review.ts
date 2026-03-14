@@ -113,8 +113,10 @@ export function buildReviewPrompt(ctx: TaskContext, diff: string): string {
 
   sections.push("# Code Review");
   sections.push(
-    "You are a code reviewer. Review the following diff against the task specification.",
-    "Focus on correctness, not style. Only flag issues that matter.",
+    "You are a critical code reviewer. Your job is to find real problems, not to rubber-stamp.",
+    "Be assertive: if something is wrong, say so directly. Do not soften your language or hedge.",
+    "Focus on correctness, security, and whether the acceptance criteria are actually met.",
+    "Do NOT approve code that merely appears to work — verify it logically.",
   );
 
   sections.push("## Task");
@@ -151,10 +153,12 @@ export function buildReviewPrompt(ctx: TaskContext, diff: string): string {
 
   sections.push("## Instructions");
   sections.push(
-    "- Use the Read and Grep tools to examine affected files for context if needed.",
+    "- Use the Read and Grep tools to examine affected files for context if needed. Don't review the diff in isolation — check how it interacts with existing code.",
     "- Return your verdict as structured JSON.",
-    "- Only flag issues you're confident about. Nits are fine but should be marked as such.",
-    '- If the diff is correct and meets acceptance criteria, approve it. Don\'t nitpick for the sake of it.',
+    "- Be direct and specific. Don't hedge with phrases like 'might be an issue' — state clearly whether it IS an issue.",
+    "- Mark severity accurately: critical = blocks merge, major = should fix, minor = nice to fix, nit = style preference.",
+    "- Pay special attention to tests: vacuous tests (that don't test real behavior) should be flagged as major issues.",
+    "- If the diff is correct and meets all acceptance criteria with meaningful tests, approve it. Being critical doesn't mean being obstructive.",
   );
 
   return sections.join("\n\n");

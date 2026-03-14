@@ -32,6 +32,7 @@ import { spawnReviewer, formatReviewFeedback } from "./review.js";
 import { acquireMergeLock, processMerge } from "./merge.js";
 import { recoverStalledTasks } from "./recovery.js";
 import { trackWorker, installShutdownHandlers } from "./shutdown.js";
+import { resolveModel } from "./model-router.js";
 import type { Task } from "./types.js";
 import type { WorkerConfig } from "./worker.js";
 import type { ReviewConfig } from "./review.js";
@@ -57,6 +58,8 @@ export interface OrchestratorConfig {
   runReview?: boolean;
   /** Model for review subagent. Default: same as worker model. */
   reviewModel?: string;
+  /** Max concurrent workers. Default: 1 (sequential). */
+  maxConcurrency?: number;
 }
 
 const DEFAULT_CONFIG = {
@@ -68,6 +71,7 @@ const DEFAULT_CONFIG = {
   enforceScope: true,
   runReview: true,
   reviewModel: "",
+  maxConcurrency: 1,
 };
 
 export type LogLevel = "info" | "warn" | "error";
@@ -170,12 +174,13 @@ export async function runOrchestrator(
   }
 
   let iterations = 0;
+  let rateLimited = false;
 
   // 4. Main loop
-  while (iterations < cfg.maxIterations) {
+  while (iterations < cfg.maxIterations && !rateLimited) {
     iterations++;
 
-    // Get next ready task
+    // Get ready tasks, up to concurrency limit
     const readyTasks = getReadyTasks(db);
     if (readyTasks.length === 0) {
       // Check for deadlock
@@ -197,32 +202,64 @@ export async function runOrchestrator(
       break;
     }
 
-    const task = readyTasks[0];
-    log("info", `Processing task: ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
-    callbacks?.onTaskStart?.(task);
+    const batch = readyTasks.slice(0, cfg.maxConcurrency);
 
-    // Process the task
-    try {
-      await processTask(db, task, cfg, log);
-    } catch (err: any) {
-      const msg = err.message ?? String(err);
+    if (batch.length === 1) {
+      // Sequential path — same as before
+      const task = batch[0];
+      log("info", `Processing task: ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
+      callbacks?.onTaskStart?.(task);
 
-      // Detect rate limits — stop the orchestrator instead of burning retries
-      if (isRateLimitError(msg)) {
-        log("error", `Rate limited: ${msg}`);
-        log("error", "Stopping orchestrator — retry after rate limit resets.");
-        // Revert task to ready so it can be picked up on the next run
-        updateTaskStatus(db, task.id, "ready");
+      try {
+        await processTask(db, task, cfg, log);
+      } catch (err: any) {
+        const msg = err.message ?? String(err);
+        if (isRateLimitError(msg)) {
+          log("error", `Rate limited: ${msg}`);
+          log("error", "Stopping orchestrator — retry after rate limit resets.");
+          updateTaskStatus(db, task.id, "ready");
+          callbacks?.onTaskFail?.(task, msg);
+          rateLimited = true;
+          break;
+        }
+        log("error", `Unexpected error processing task ${task.id}: ${msg}`);
+        updateTaskStatus(db, task.id, "failed");
+        updateTaskMetrics(db, task.id, { error_summary: `Unexpected: ${msg}` });
         callbacks?.onTaskFail?.(task, msg);
-        break;
+      }
+    } else {
+      // Parallel path — run batch concurrently
+      log("info", `Processing ${batch.length} tasks in parallel:`);
+      for (const task of batch) {
+        log("info", `  - ${task.title} [${task.id.slice(0, 8)}] (attempt ${task.attempt_count + 1}/${task.max_attempts})`);
+        callbacks?.onTaskStart?.(task);
       }
 
-      log("error", `Unexpected error processing task ${task.id}: ${msg}`);
-      updateTaskStatus(db, task.id, "failed");
-      updateTaskMetrics(db, task.id, {
-        error_summary: `Unexpected: ${msg}`,
-      });
-      callbacks?.onTaskFail?.(task, msg);
+      const results = await Promise.allSettled(
+        batch.map((task) => processTask(db, task, cfg, log)),
+      );
+
+      // Handle results
+      for (let i = 0; i < results.length; i++) {
+        const result = results[i];
+        const task = batch[i];
+
+        if (result.status === "rejected") {
+          const msg = result.reason?.message ?? String(result.reason);
+          if (isRateLimitError(msg)) {
+            log("error", `Rate limited: ${msg}`);
+            log("error", "Stopping orchestrator — retry after rate limit resets.");
+            updateTaskStatus(db, task.id, "ready");
+            callbacks?.onTaskFail?.(task, msg);
+            rateLimited = true;
+          } else {
+            log("error", `Unexpected error processing task ${task.id}: ${msg}`);
+            updateTaskStatus(db, task.id, "failed");
+            updateTaskMetrics(db, task.id, { error_summary: `Unexpected: ${msg}` });
+            callbacks?.onTaskFail?.(task, msg);
+          }
+        }
+      }
     }
 
     // Promote any newly eligible tasks
@@ -273,16 +310,27 @@ async function processTask(
   const priorFeedback = task.error_summary; // from previous attempt
   const taskContext = buildTaskContext(task, cfg.repoPath, priorFeedback);
 
+  // Select model — CLI override takes precedence, otherwise route by complexity
+  const workerModel = resolveModel(task, cfg.model === DEFAULT_CONFIG.model ? null : cfg.model);
+  const taskLabel = `[${task.id.slice(0, 8)}]`;
+  let turnCount = 0;
+
   const workerConfig: WorkerConfig = {
     cwd: worktree.path,
-    model: cfg.model,
+    model: workerModel,
     maxBudgetUsd: cfg.maxBudgetPerTask,
     maxTurns: cfg.maxTurnsPerTask,
     enforceScope: cfg.enforceScope,
     ephemeral: true,
+    onMessage: (message) => {
+      if (message.type === "assistant") {
+        turnCount++;
+        log("info", `${taskLabel} Worker turn ${turnCount}`);
+      }
+    },
   };
 
-  log("info", `Spawning worker in ${worktree.path}`);
+  log("info", `Spawning worker in ${worktree.path} (model: ${workerModel})`);
   const startTime = Date.now();
 
   const workerPromise = spawnWorker(taskContext, workerConfig);

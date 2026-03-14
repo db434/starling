@@ -42,6 +42,7 @@ Options:
   --no-recovery        Skip crash recovery on startup
   --no-scope           Don't enforce scope constraints
   --no-review          Skip LLM review before merge
+  --concurrency <n>    Max parallel workers (default: 1)
 
 Task file format (JSON array):
   [
@@ -69,6 +70,7 @@ function parseArgs(argv: string[]): {
   runRecovery: boolean;
   enforceScope: boolean;
   runReview: boolean;
+  concurrency: number;
 } {
   const args = argv.slice(2);
 
@@ -91,6 +93,7 @@ function parseArgs(argv: string[]): {
   let runRecovery = true;
   let enforceScope = true;
   let runReview = true;
+  let concurrency = 1;
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
@@ -121,6 +124,9 @@ function parseArgs(argv: string[]): {
       case "--no-review":
         runReview = false;
         break;
+      case "--concurrency":
+        concurrency = parseInt(args[++i], 10);
+        break;
       default:
         console.error(`Unknown option: ${args[i]}`);
         usage();
@@ -149,6 +155,7 @@ function parseArgs(argv: string[]): {
     runRecovery,
     enforceScope,
     runReview,
+    concurrency,
   };
 }
 
@@ -277,6 +284,7 @@ async function main(): Promise<void> {
     runRecovery: opts.runRecovery,
     enforceScope: opts.enforceScope,
     runReview: opts.runReview,
+    maxConcurrency: opts.concurrency,
   });
   const totalDuration = Date.now() - startTime;
 

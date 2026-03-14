@@ -89,9 +89,11 @@ export interface WorkerConfig {
   enforceScope?: boolean;
   /** Don't persist session to disk. */
   ephemeral?: boolean;
+  /** Called for each SDK message (for progress logging). */
+  onMessage?: (message: SDKMessage) => void;
 }
 
-const DEFAULT_WORKER_CONFIG: Required<Omit<WorkerConfig, "cwd">> = {
+const DEFAULT_WORKER_CONFIG: Required<Omit<WorkerConfig, "cwd" | "onMessage">> = {
   model: "claude-sonnet-4-6",
   maxBudgetUsd: 5.0,
   maxTurns: 100,
@@ -165,10 +167,20 @@ export function buildWorkerPrompt(ctx: TaskContext): string {
   sections.push(
     "1. Read and understand the relevant files.",
     "2. Implement the changes to satisfy the acceptance criteria.",
-    "3. Write tests for your changes.",
+    "3. Write meaningful tests — not just happy-path. Test edge cases, error conditions, and boundary values.",
     "4. Run the verification commands to ensure everything passes.",
-    "5. If the task is infeasible or the spec is unclear, report status: blocked with a reason.",
+    "5. If the task is infeasible or the spec is unclear, report status: blocked with a clear reason. Do NOT guess at ambiguous requirements — push back.",
     "6. Commit your changes with a descriptive message.",
+  );
+
+  // Assertiveness
+  sections.push("## Approach");
+  sections.push(
+    "Be thorough and assertive:",
+    "- If the spec is ambiguous or contradictory, report blocked rather than guessing.",
+    "- If prior feedback from a reviewer seems wrong, explain why in your summary. You may disagree with review comments if you have good technical reasons.",
+    "- Write tests that actually verify behavior, not tests that just confirm the code runs. Vacuous tests (e.g., `expect(fn()).toBeDefined()`) are worse than no tests.",
+    "- Prefer simple, correct implementations over clever ones.",
   );
 
   return sections.join("\n\n");
@@ -298,6 +310,7 @@ export async function spawnWorker(
   try {
     const stream = query({ prompt, options });
     for await (const message of stream) {
+      cfg.onMessage?.(message);
       if (message.type === "result") {
         resultMessage = message as SDKResultMessage;
       }
