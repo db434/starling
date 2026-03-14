@@ -68,7 +68,17 @@ export {
   acquireMergeLock,
   processMerge,
 } from "./merge.js";
-export type { MergeOutcome } from "./merge.js";
+export type { MergeOutcome, MergeConfig } from "./merge.js";
+export {
+  spawnConflictResolver,
+  buildConflictPrompt,
+  CONFLICT_OUTPUT_SCHEMA,
+} from "./conflict-resolver.js";
+export type {
+  ConflictOutput,
+  ConflictResult,
+  ConflictResolverConfig,
+} from "./conflict-resolver.js";
 export { recoverStalledTasks } from "./recovery.js";
 export type { RecoveryResult } from "./recovery.js";
 export {
@@ -95,9 +105,17 @@ export type { PlannedTask, PlanResult, PlannerConfig } from "./planner.js";
 export { selectModelTier, resolveModel, DEFAULT_MODELS } from "./model-router.js";
 export type { ModelTier, ModelConfig } from "./model-router.js";
 export { runOrchestrator } from "./orchestrator.js";
-export type { OrchestratorConfig, OrchestratorCallbacks } from "./orchestrator.js";
+export type { OrchestratorConfig, OrchestratorCallbacks, OrchestratorExitReason } from "./orchestrator.js";
 export { generateClaudeMd, initClaudeMd } from "./claudemd.js";
 export { detectFlakyTests, isOnlyFlakyFailures } from "./flaky-detect.js";
+export {
+  detectAnomalies,
+  detectDurationOutliers,
+  detectRetryLoops,
+  detectRepeatedReviewIssues,
+  detectEscalationRate,
+} from "./anomaly.js";
+export type { Anomaly, AnomalyType, AnomalyConfig } from "./anomaly.js";
 export type { FlakyDetectionResult } from "./flaky-detect.js";
 export {
   computeRunMetrics,

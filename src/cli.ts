@@ -411,21 +411,30 @@ async function runCommand(
 
   console.log();
 
-  // Run orchestrator
+  // Run orchestrator with automatic rotation (spec §6.2).
+  // When the orchestrator hits rotation limits, restart with fresh context.
   const startTime = Date.now();
-  await runOrchestrator(db, {
-    repoPath,
-    dbPath,
-    model,
-    maxBudgetPerTask: budget,
-    maxTurnsPerTask: overrides.maxTurns ?? 100,
-    maxIterations: overrides.maxIterations ?? 50,
-    runRecovery: overrides.runRecovery ?? true,
-    enforceScope: overrides.enforceScope ?? true,
-    runReview: overrides.runReview ?? true,
-    maxConcurrency: overrides.concurrency ?? 1,
-    detectFlaky: overrides.detectFlaky ?? false,
-  });
+  let rotation = 0;
+  let exitReason: string;
+  do {
+    rotation++;
+    if (rotation > 1) {
+      console.log(`[conductor] Rotating orchestrator (session ${rotation})...`);
+    }
+    exitReason = await runOrchestrator(db, {
+      repoPath,
+      dbPath,
+      model,
+      maxBudgetPerTask: budget,
+      maxTurnsPerTask: overrides.maxTurns ?? 100,
+      maxIterations: overrides.maxIterations ?? 50,
+      runRecovery: rotation === 1 ? (overrides.runRecovery ?? true) : false,
+      enforceScope: overrides.enforceScope ?? true,
+      runReview: overrides.runReview ?? true,
+      maxConcurrency: overrides.concurrency ?? 1,
+      detectFlaky: overrides.detectFlaky ?? false,
+    });
+  } while (exitReason === "rotation_needed");
   const totalDuration = Date.now() - startTime;
 
   printSummary(db, createdIds, totalDuration);
@@ -639,19 +648,27 @@ async function runResume(argv: string[]): Promise<void> {
   promotePendingToReady(db);
 
   const startTime = Date.now();
-  await runOrchestrator(db, {
-    repoPath,
-    dbPath,
-    model,
-    maxBudgetPerTask: budget,
-    maxTurnsPerTask: maxTurns,
-    maxIterations: maxIterations,
-    runRecovery: true, // Always run recovery on resume
-    enforceScope,
-    runReview,
-    maxConcurrency: concurrency,
-    detectFlaky,
-  });
+  let rotation = 0;
+  let exitReason: string;
+  do {
+    rotation++;
+    if (rotation > 1) {
+      console.log(`[conductor] Rotating orchestrator (session ${rotation})...`);
+    }
+    exitReason = await runOrchestrator(db, {
+      repoPath,
+      dbPath,
+      model,
+      maxBudgetPerTask: budget,
+      maxTurnsPerTask: maxTurns,
+      maxIterations: maxIterations,
+      runRecovery: rotation === 1,
+      enforceScope,
+      runReview,
+      maxConcurrency: concurrency,
+      detectFlaky,
+    });
+  } while (exitReason === "rotation_needed");
   const totalDuration = Date.now() - startTime;
 
   const allTasks = getAllTasks(db);

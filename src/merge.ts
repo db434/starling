@@ -15,6 +15,7 @@ import Database from "better-sqlite3";
 import { removeWorktree } from "./worktree.js";
 import { runVerification, formatVerificationFeedback } from "./verification.js";
 import { detectVerificationCommands } from "./context-builder.js";
+import { spawnConflictResolver } from "./conflict-resolver.js";
 import type { VerificationResult } from "./verification.js";
 
 const execFileAsync = promisify(execFile);
@@ -79,6 +80,7 @@ async function rebaseOnMain(
   repoPath: string,
   worktreePath: string,
   mainBranch: string,
+  abortOnFailure: boolean = true,
 ): Promise<{ ok: true } | { ok: false; details: string }> {
   try {
     // Fetch latest main
@@ -99,19 +101,32 @@ async function rebaseOnMain(
     );
     return { ok: true };
   } catch (err: any) {
-    // Abort the failed rebase
-    try {
-      await execFileAsync("git", ["rebase", "--abort"], {
-        cwd: worktreePath,
-        timeout: 10000,
-      });
-    } catch {
-      // Already aborted or not in rebase state
+    if (abortOnFailure) {
+      try {
+        await execFileAsync("git", ["rebase", "--abort"], {
+          cwd: worktreePath,
+          timeout: 10000,
+        });
+      } catch {
+        // Already aborted or not in rebase state
+      }
     }
     return {
       ok: false,
       details: err.stderr || err.message || String(err),
     };
+  }
+}
+
+/** Abort an in-progress rebase. */
+async function abortRebase(worktreePath: string): Promise<void> {
+  try {
+    await execFileAsync("git", ["rebase", "--abort"], {
+      cwd: worktreePath,
+      timeout: 10000,
+    });
+  } catch {
+    // Not in rebase state or already aborted
   }
 }
 
@@ -172,8 +187,18 @@ async function squashMerge(
   }
 }
 
+export interface MergeConfig {
+  /** Model to use for conflict resolution agent. */
+  model?: string;
+  /** Whether to attempt automated conflict resolution. Defaults to true. */
+  resolveConflicts?: boolean;
+}
+
 /**
  * Process a merge: rebase, re-verify, squash merge, cleanup.
+ *
+ * If rebase fails and resolveConflicts is enabled, spawns a
+ * conflict-resolution agent to attempt automatic resolution (spec §4.2).
  *
  * Must be called while holding the merge lock.
  */
@@ -182,13 +207,44 @@ export async function processMerge(
   worktreePath: string,
   branchName: string,
   taskTitle: string,
+  config?: MergeConfig,
 ): Promise<MergeOutcome> {
   const mainBranch = await getMainBranch(repoPath);
+  const resolveConflicts = config?.resolveConflicts ?? true;
 
   // 1. Rebase on latest main
-  const rebaseResult = await rebaseOnMain(repoPath, worktreePath, mainBranch);
+  // Don't auto-abort if we want to attempt conflict resolution —
+  // the resolver agent needs the in-progress rebase state with conflict markers.
+  const rebaseResult = await rebaseOnMain(
+    repoPath, worktreePath, mainBranch,
+    /* abortOnFailure */ !resolveConflicts,
+  );
   if (!rebaseResult.ok) {
-    return { ok: false, reason: "rebase_conflict", details: rebaseResult.details };
+    if (resolveConflicts) {
+      // Spawn conflict-resolution agent (spec §4.2).
+      // The agent resolves conflicts in-place and runs `git rebase --continue`.
+      const resolution = await spawnConflictResolver({
+        cwd: worktreePath,
+        model: config?.model,
+        taskTitle,
+        branchName,
+        targetBranch: mainBranch,
+        conflictDetails: rebaseResult.details,
+      });
+
+      if (!resolution.success) {
+        // Agent couldn't resolve — abort the stalled rebase
+        await abortRebase(worktreePath);
+        return {
+          ok: false,
+          reason: "rebase_conflict",
+          details: `Conflict resolution failed: ${resolution.output?.error_message ?? resolution.raw_result ?? rebaseResult.details}`,
+        };
+      }
+      // Conflict resolver succeeded — continue with verification
+    } else {
+      return { ok: false, reason: "rebase_conflict", details: rebaseResult.details };
+    }
   }
 
   // 2. Re-run fast verification in the worktree

@@ -18,6 +18,7 @@ import {
   addTaskLog,
   getTaskProgress,
   hasIncompleteTasksWithNoneReady,
+  getAllTasks,
 } from "./tasks.js";
 import { buildTaskContext, filterByTier } from "./context-builder.js";
 import { runVerification, formatVerificationFeedback } from "./verification.js";
@@ -34,6 +35,7 @@ import { acquireMergeLock, processMerge } from "./merge.js";
 import { recoverStalledTasks } from "./recovery.js";
 import { trackWorker, installShutdownHandlers } from "./shutdown.js";
 import { resolveModel } from "./model-router.js";
+import { detectAnomalies } from "./anomaly.js";
 import path from "path";
 import type { Task } from "./types.js";
 import type { WorkerConfig } from "./worker.js";
@@ -64,6 +66,10 @@ export interface OrchestratorConfig {
   maxConcurrency?: number;
   /** Run flaky test detection during baseline. Default: false (adds latency). */
   detectFlaky?: boolean;
+  /** Max tasks to process before rotation (context recycling). Default: 20. Spec §6.2. */
+  maxTasksBeforeRotation?: number;
+  /** Max tokens across all workers before rotation. Default: 500000. Spec §6.2. */
+  maxTokensBeforeRotation?: number;
 }
 
 const DEFAULT_CONFIG = {
@@ -77,6 +83,8 @@ const DEFAULT_CONFIG = {
   reviewModel: "",
   maxConcurrency: 1,
   detectFlaky: false,
+  maxTasksBeforeRotation: 20,
+  maxTokensBeforeRotation: 500_000,
 };
 
 export type LogLevel = "info" | "warn" | "error";
@@ -172,17 +180,25 @@ async function getDiff(worktreePath: string): Promise<string> {
   }
 }
 
+export type OrchestratorExitReason =
+  | "all_done"
+  | "deadlock"
+  | "no_ready_tasks"
+  | "max_iterations"
+  | "rotation_needed"
+  | "rate_limited";
+
 /**
  * Run the main orchestrator loop.
  *
- * Returns when all tasks are complete, no more ready tasks exist, or
- * maxIterations is reached.
+ * Returns when all tasks are complete, no more ready tasks exist,
+ * maxIterations is reached, or rotation is needed (spec §6.2).
  */
 export async function runOrchestrator(
   db: Database.Database,
   config: OrchestratorConfig,
   callbacks?: OrchestratorCallbacks,
-): Promise<void> {
+): Promise<OrchestratorExitReason> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   const log = callbacks?.onLog ?? defaultLog;
 
@@ -207,7 +223,7 @@ export async function runOrchestrator(
       const feedback = formatVerificationFeedback(baseline);
       log("error", `Baseline verification failed — main is broken:\n${feedback.slice(0, 500)}`);
       log("error", "Fix the baseline before running the orchestrator.");
-      return;
+      return "deadlock";
     }
     log("info", `Baseline OK (${formatDurationShort(baseline.duration_ms)})`);
   } else {
@@ -236,6 +252,8 @@ export async function runOrchestrator(
 
   let iterations = 0;
   let rateLimited = false;
+  let tasksProcessed = 0;
+  let totalTokens = 0;
 
   // 4. Main loop
   while (iterations < cfg.maxIterations && !rateLimited) {
@@ -327,6 +345,9 @@ export async function runOrchestrator(
       }
     }
 
+    // Track tasks processed this session
+    tasksProcessed += batch.length;
+
     // Promote any newly eligible tasks
     promotePendingToReady(db);
 
@@ -334,11 +355,40 @@ export async function runOrchestrator(
     const progress = getTaskProgress(db);
     callbacks?.onProgress?.(progress);
     log("info", `Progress: ${progress.done}/${progress.total} done, ${progress.failed} failed, ${progress.pending} pending`);
+
+    // Anomaly detection (spec §7.1)
+    const allTasks = getAllTasks(db);
+    const anomalies = detectAnomalies(db, allTasks);
+    for (const anomaly of anomalies) {
+      const level = anomaly.severity === "critical" ? "error" : "warn";
+      log(level, `[anomaly] ${anomaly.message}`);
+    }
+
+    // Rotation check (spec §6.2): after N tasks, rotate for fresh context
+    if (tasksProcessed >= cfg.maxTasksBeforeRotation) {
+      log("info", `Processed ${tasksProcessed} tasks — rotation recommended for fresh context.`);
+      return "rotation_needed";
+    }
+  }
+
+  if (rateLimited) {
+    return "rate_limited";
   }
 
   if (iterations >= cfg.maxIterations) {
     log("warn", `Reached max iterations (${cfg.maxIterations}). Orchestrator should be rotated for fresh context.`);
+    return "max_iterations";
   }
+
+  // Determine why we exited
+  const finalProgress = getTaskProgress(db);
+  if (finalProgress.total === finalProgress.done + finalProgress.skipped) {
+    return "all_done";
+  }
+  if (hasIncompleteTasksWithNoneReady(db)) {
+    return "deadlock";
+  }
+  return "no_ready_tasks";
 }
 
 /** Process a single task through the full lifecycle. */
@@ -603,6 +653,7 @@ async function processTask(
       worktree.path,
       branchName,
       task.title,
+      { model: cfg.model, resolveConflicts: true },
     );
 
     if (mergeResult.ok) {
