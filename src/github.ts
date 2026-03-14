@@ -118,7 +118,9 @@ export async function listIssues(
   ];
 
   if (labels && labels.length > 0) {
-    args.push("--label", labels.join(","));
+    for (const label of labels) {
+      args.push("--label", label);
+    }
   }
 
   const { stdout } = await execFileAsync("gh", args, {

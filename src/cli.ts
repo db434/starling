@@ -60,6 +60,7 @@ Run Options:
 Plan Options:
   --goal <description> High-level goal to decompose (required)
   --context <text>     Additional context for the planner
+  --from-issues        Use open GitHub issues as additional context
   --output <file>      Output file for generated tasks (default: stdout)
   --model <model>      Planner model (default: claude-opus-4-6)
   --budget <usd>       Max budget for planning (default: 2.0)
@@ -237,6 +238,7 @@ async function runPlan(argv: string[]): Promise<void> {
   const repoPath = path.resolve(args[1]);
   let goal = "";
   let context = "";
+  let fromIssues = false;
   let outputFile = "";
   let model = "claude-opus-4-6";
   let budget = 2.0;
@@ -246,6 +248,7 @@ async function runPlan(argv: string[]): Promise<void> {
     switch (args[i]) {
       case "--goal": goal = args[++i]; break;
       case "--context": context = args[++i]; break;
+      case "--from-issues": fromIssues = true; break;
       case "--output": outputFile = args[++i]; break;
       case "--model": model = args[++i]; break;
       case "--budget": budget = parseFloat(args[++i]); break;
@@ -264,6 +267,24 @@ async function runPlan(argv: string[]): Promise<void> {
   if (!fs.existsSync(repoPath)) {
     console.error(`Error: Repository path does not exist: ${repoPath}`);
     process.exit(1);
+  }
+
+  // Optionally pull GitHub issues as additional context
+  if (fromIssues) {
+    try {
+      const issues = await listIssues(repoPath, 20);
+      if (issues.length > 0) {
+        const issueContext = issues
+          .map((i) => `- #${i.number}: ${i.title}${i.body ? ` — ${i.body.slice(0, 200)}` : ""}`)
+          .join("\n");
+        context = context
+          ? `${context}\n\nOpen GitHub Issues:\n${issueContext}`
+          : `Open GitHub Issues:\n${issueContext}`;
+        console.log(`[conductor] Loaded ${issues.length} GitHub issues as context`);
+      }
+    } catch (err: any) {
+      console.log(`[conductor] Could not load GitHub issues: ${err.message}`);
+    }
   }
 
   console.log(`[conductor] Planning tasks for: ${repoPath}`);
