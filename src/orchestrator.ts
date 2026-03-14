@@ -632,9 +632,11 @@ async function processTask(
     return;
   }
 
-  // Check for blocked status from worker
+  // Check for blocked status from worker (spec §6.4: blocked doesn't consume retries)
   if (result.output?.status === "blocked") {
     log("warn", `Worker reports blocked: ${result.output.blocked_reason}`);
+    // Decrement attempt counter since blocked shouldn't consume retries
+    db.prepare("UPDATE tasks SET attempt_count = MAX(0, attempt_count - 1) WHERE id = ?").run(task.id);
     updateTaskStatus(db, task.id, "blocked");
     updateTaskMetrics(db, task.id, {
       error_summary: result.output.blocked_reason ?? "Spec issue",
