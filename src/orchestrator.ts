@@ -878,6 +878,17 @@ function handleWorkerFailure(
   const attempt = updatedTask.attempt_count;
 
   if (attempt >= task.max_attempts) {
+    // Graceful degradation (spec §6.5): skip nice_to_have tasks instead of failing
+    if (task.priority === "nice_to_have") {
+      log("warn", `Task "${task.title}" exhausted retries — skipping (priority: nice_to_have)`);
+      updateTaskStatus(db, task.id, "failed");
+      updateTaskStatus(db, task.id, "pending");
+      updateTaskStatus(db, task.id, "skipped");
+      updateTaskMetrics(db, task.id, {
+        error_summary: `Skipped after ${task.max_attempts} attempts (nice_to_have). Last error: ${errorDetails.slice(0, 400)}`,
+      });
+      return;
+    }
     log("error", `Task ${task.id} exhausted all ${task.max_attempts} attempts — marking as failed`);
     updateTaskStatus(db, task.id, "failed");
     updateTaskMetrics(db, task.id, {
