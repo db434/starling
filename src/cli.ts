@@ -30,6 +30,14 @@ interface TaskFileEntry {
   depends_on?: number[]; // indices of tasks in the array that this depends on
 }
 
+function requireArg(args: string[], i: number, flag: string): string {
+  if (i >= args.length) {
+    console.error(`Error: ${flag} requires a value`);
+    process.exit(1);
+  }
+  return args[i];
+}
+
 function usage(): never {
   console.log(`
 Conductor — Agent orchestrator for coding projects
@@ -56,9 +64,11 @@ Run Options:
   --no-review          Skip LLM review before merge
   --concurrency <n>    Max parallel workers (default: 1)
   --detect-flaky       Run flaky test detection during baseline (slower startup)
+  --no-watchdog        Disable periodic watchdog agent
 
 Resume Options:
   --extra-retries <n>  Add N extra retries to exhausted tasks (default: 0)
+  (also accepts all Run Options above)
 
 Plan Options:
   --goal <description> High-level goal to decompose (required)
@@ -85,6 +95,7 @@ function parseArgs(argv: string[]): {
   runReview: boolean;
   concurrency: number;
   detectFlaky: boolean;
+  watchdog: boolean;
 } {
   const args = argv.slice(2);
 
@@ -109,26 +120,27 @@ function parseArgs(argv: string[]): {
   let runReview = true;
   let concurrency = 1;
   let detectFlaky = false;
+  let watchdog = true;
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
       case "--tasks":
-        tasksFile = args[++i];
+        tasksFile = requireArg(args, ++i, "--tasks");
         break;
       case "--db":
-        dbPath = args[++i];
+        dbPath = requireArg(args, ++i, "--db");
         break;
       case "--model":
-        model = args[++i];
+        model = requireArg(args, ++i, "--model");
         break;
       case "--budget":
-        budget = parseFloat(args[++i]);
+        budget = parseFloat(requireArg(args, ++i, "--budget"));
         break;
       case "--max-turns":
-        maxTurns = parseInt(args[++i], 10);
+        maxTurns = parseInt(requireArg(args, ++i, "--max-turns"), 10);
         break;
       case "--max-iterations":
-        maxIterations = parseInt(args[++i], 10);
+        maxIterations = parseInt(requireArg(args, ++i, "--max-iterations"), 10);
         break;
       case "--no-recovery":
         runRecovery = false;
@@ -140,10 +152,13 @@ function parseArgs(argv: string[]): {
         runReview = false;
         break;
       case "--concurrency":
-        concurrency = parseInt(args[++i], 10);
+        concurrency = parseInt(requireArg(args, ++i, "--concurrency"), 10);
         break;
       case "--detect-flaky":
         detectFlaky = true;
+        break;
+      case "--no-watchdog":
+        watchdog = false;
         break;
       default:
         console.error(`Unknown option: ${args[i]}`);
@@ -175,6 +190,7 @@ function parseArgs(argv: string[]): {
     runReview,
     concurrency,
     detectFlaky,
+    watchdog,
   };
 }
 
@@ -249,12 +265,12 @@ async function runPlan(argv: string[]): Promise<void> {
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
-      case "--goal": goal = args[++i]; break;
-      case "--context": context = args[++i]; break;
+      case "--goal": goal = requireArg(args, ++i, "--goal"); break;
+      case "--context": context = requireArg(args, ++i, "--context"); break;
       case "--from-issues": fromIssues = true; break;
-      case "--output": outputFile = args[++i]; break;
-      case "--model": model = args[++i]; break;
-      case "--budget": budget = parseFloat(args[++i]); break;
+      case "--output": outputFile = requireArg(args, ++i, "--output"); break;
+      case "--model": model = requireArg(args, ++i, "--model"); break;
+      case "--budget": budget = parseFloat(requireArg(args, ++i, "--budget")); break;
       case "--run": runAfter = true; break;
       default:
         console.error(`Unknown plan option: ${args[i]}`);
@@ -357,6 +373,7 @@ async function runCommand(
     runReview?: boolean;
     concurrency?: number;
     detectFlaky?: boolean;
+    watchdog?: boolean;
   },
 ): Promise<void> {
   const dbPath = overrides.dbPath ?? path.join(repoPath, ".conductor", "conductor.db");
@@ -433,6 +450,7 @@ async function runCommand(
       runReview: overrides.runReview ?? true,
       maxConcurrency: overrides.concurrency ?? 1,
       detectFlaky: overrides.detectFlaky ?? false,
+      watchdogInterval: (overrides.watchdog ?? true) ? undefined : 0,
     });
   } while (exitReason === "rotation_needed");
   const totalDuration = Date.now() - startTime;
@@ -454,7 +472,7 @@ async function runStatus(argv: string[]): Promise<void> {
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
-      case "--db": dbPath = args[++i]; break;
+      case "--db": dbPath = requireArg(args, ++i, "--db"); break;
       case "--verbose": case "-v": verbose = true; break;
     }
   }
@@ -534,7 +552,7 @@ function runMetricsCommand(argv: string[]): void {
   let dbPath = "";
 
   for (let i = 2; i < args.length; i++) {
-    if (args[i] === "--db") dbPath = args[++i];
+    if (args[i] === "--db") dbPath = requireArg(args, ++i, "--db");
   }
 
   if (!dbPath) {
@@ -585,20 +603,22 @@ async function runResume(argv: string[]): Promise<void> {
   let runReview = true;
   let concurrency = 1;
   let detectFlaky = false;
+  let watchdog = true;
   let extraRetries = 0;
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
-      case "--db": dbPath = args[++i]; break;
-      case "--model": model = args[++i]; break;
-      case "--budget": budget = parseFloat(args[++i]); break;
-      case "--max-turns": maxTurns = parseInt(args[++i], 10); break;
-      case "--max-iterations": maxIterations = parseInt(args[++i], 10); break;
+      case "--db": dbPath = requireArg(args, ++i, "--db"); break;
+      case "--model": model = requireArg(args, ++i, "--model"); break;
+      case "--budget": budget = parseFloat(requireArg(args, ++i, "--budget")); break;
+      case "--max-turns": maxTurns = parseInt(requireArg(args, ++i, "--max-turns"), 10); break;
+      case "--max-iterations": maxIterations = parseInt(requireArg(args, ++i, "--max-iterations"), 10); break;
       case "--no-scope": enforceScope = false; break;
       case "--no-review": runReview = false; break;
-      case "--concurrency": concurrency = parseInt(args[++i], 10); break;
+      case "--concurrency": concurrency = parseInt(requireArg(args, ++i, "--concurrency"), 10); break;
       case "--detect-flaky": detectFlaky = true; break;
-      case "--extra-retries": extraRetries = parseInt(args[++i], 10); break;
+      case "--no-watchdog": watchdog = false; break;
+      case "--extra-retries": extraRetries = parseInt(requireArg(args, ++i, "--extra-retries"), 10); break;
     }
   }
 
@@ -667,6 +687,7 @@ async function runResume(argv: string[]): Promise<void> {
       runReview,
       maxConcurrency: concurrency,
       detectFlaky,
+      watchdogInterval: watchdog ? undefined : 0,
     });
   } while (exitReason === "rotation_needed");
   const totalDuration = Date.now() - startTime;
@@ -690,9 +711,9 @@ async function runImport(argv: string[]): Promise<void> {
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
-      case "--label": labels.push(args[++i]); break;
-      case "--limit": limit = parseInt(args[++i], 10); break;
-      case "--output": outputFile = args[++i]; break;
+      case "--label": labels.push(requireArg(args, ++i, "--label")); break;
+      case "--limit": limit = parseInt(requireArg(args, ++i, "--limit"), 10); break;
+      case "--output": outputFile = requireArg(args, ++i, "--output"); break;
     }
   }
 
@@ -739,8 +760,8 @@ function runWatch(argv: string[]): void {
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
-      case "--db": dbPath = args[++i]; break;
-      case "--interval": interval = parseFloat(args[++i]); break;
+      case "--db": dbPath = requireArg(args, ++i, "--db"); break;
+      case "--interval": interval = parseFloat(requireArg(args, ++i, "--interval")); break;
     }
   }
 
@@ -850,6 +871,7 @@ async function main(): Promise<void> {
     runReview: opts.runReview,
     concurrency: opts.concurrency,
     detectFlaky: opts.detectFlaky,
+    watchdog: opts.watchdog,
   });
 }
 

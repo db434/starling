@@ -8,6 +8,7 @@ export {
   updateMaxAttempts,
   getReadyTasks,
   promotePendingToReady,
+  completeParentsWithAllChildrenDone,
   getTaskChildren,
   getTaskProgress,
   addTaskLog,

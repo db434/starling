@@ -12,6 +12,7 @@ import {
   getTask,
   getReadyTasks,
   promotePendingToReady,
+  completeParentsWithAllChildrenDone,
   updateTaskStatus,
   updateTaskMetrics,
   incrementAttempt,
@@ -270,6 +271,8 @@ export async function runOrchestrator(
   if (promoted > 0) {
     log("info", `Promoted ${promoted} pending task(s) to ready`);
   }
+  // Complete parent tasks whose children are all done
+  completeParentsWithAllChildrenDone(db);
 
   let iterations = 0;
   let rateLimited = false;
@@ -322,11 +325,22 @@ export async function runOrchestrator(
         rateLimitRetries = 0; // Reset on success
       } catch (err: any) {
         const msg = err.message ?? String(err);
+        // Re-read task to get current state after processTask may have changed it
+        const currentTask = getTask(db, task.id);
+        const currentStatus = currentTask?.status ?? "in_progress";
+
         if (isRateLimitError(msg)) {
           rateLimitRetries++;
+          // Requeue: return to ready via valid state transitions.
+          // Rate limits shouldn't consume retries (not the task's fault).
+          if (currentStatus === "in_progress") {
+            db.prepare("UPDATE tasks SET attempt_count = MAX(0, attempt_count - 1) WHERE id = ?").run(task.id);
+            updateTaskStatus(db, task.id, "failed");
+            updateTaskStatus(db, task.id, "pending");
+            updateTaskStatus(db, task.id, "ready");
+          }
           if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
             log("error", `Rate limited ${rateLimitRetries} times — stopping orchestrator.`);
-            updateTaskStatus(db, task.id, "ready");
             callbacks?.onTaskFail?.(task, msg);
             rateLimited = true;
             break;
@@ -334,12 +348,13 @@ export async function runOrchestrator(
           // Exponential backoff (spec §6.4): 30s, 60s, 120s
           const backoffMs = 30_000 * Math.pow(2, rateLimitRetries - 1);
           log("warn", `Rate limited (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES}). Backing off ${backoffMs / 1000}s...`);
-          updateTaskStatus(db, task.id, "ready");
           await new Promise((r) => setTimeout(r, backoffMs));
           continue; // Retry the loop iteration
         }
         log("error", `Unexpected error processing task ${task.id}: ${msg}`);
-        updateTaskStatus(db, task.id, "failed");
+        if (currentStatus === "in_progress") {
+          updateTaskStatus(db, task.id, "failed");
+        }
         updateTaskMetrics(db, task.id, { error_summary: `Unexpected: ${msg}` });
         callbacks?.onTaskFail?.(task, msg);
       }
@@ -362,17 +377,28 @@ export async function runOrchestrator(
 
         if (result.status === "rejected") {
           const msg = result.reason?.message ?? String(result.reason);
+          const currentTask = getTask(db, task.id);
+          const currentStatus = currentTask?.status ?? "in_progress";
+
           if (isRateLimitError(msg)) {
             rateLimitRetries++;
             log("warn", `Rate limited on task ${task.id} (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES})`);
-            updateTaskStatus(db, task.id, "ready");
+            // Requeue via valid state transitions. Don't consume retries.
+            if (currentStatus === "in_progress") {
+              db.prepare("UPDATE tasks SET attempt_count = MAX(0, attempt_count - 1) WHERE id = ?").run(task.id);
+              updateTaskStatus(db, task.id, "failed");
+              updateTaskStatus(db, task.id, "pending");
+              updateTaskStatus(db, task.id, "ready");
+            }
             callbacks?.onTaskFail?.(task, msg);
             if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
               rateLimited = true;
             }
           } else {
             log("error", `Unexpected error processing task ${task.id}: ${msg}`);
-            updateTaskStatus(db, task.id, "failed");
+            if (currentStatus === "in_progress") {
+              updateTaskStatus(db, task.id, "failed");
+            }
             updateTaskMetrics(db, task.id, { error_summary: `Unexpected: ${msg}` });
             callbacks?.onTaskFail?.(task, msg);
           }
@@ -390,8 +416,9 @@ export async function runOrchestrator(
     // Track tasks processed this session
     tasksProcessed += batch.length;
 
-    // Promote any newly eligible tasks
+    // Promote any newly eligible tasks and complete parent tasks
     promotePendingToReady(db);
+    completeParentsWithAllChildrenDone(db);
 
     // Report progress
     const progress = getTaskProgress(db);
@@ -553,12 +580,11 @@ async function processTask(
           }
         }
 
-        // Parent task blocks until all subtasks done — mark as blocked
-        updateTaskStatus(db, task.id, "ready"); // stay ready, will be re-evaluated
-        // Actually we should mark it as blocked/pending since it now has children
-        // But for now, skip this task — subtasks will be picked up next iteration
-        log("info", `  Decomposed into ${subtaskIds.length} subtasks. Parent task will complete when subtasks finish.`);
+        // Parent task blocks until all subtasks done.
+        // Transition: ready -> in_progress -> blocked (valid state path)
+        updateTaskStatus(db, task.id, "in_progress");
         updateTaskStatus(db, task.id, "blocked");
+        log("info", `  Decomposed into ${subtaskIds.length} subtasks. Parent task will complete when subtasks finish.`);
         return;
       }
       // If decomposition failed, fall through and attempt the task directly
@@ -810,9 +836,11 @@ async function processTask(
   // Process merge
   const release = acquireMergeLock(db);
   if (!release) {
-    log("warn", "Merge lock held by another process — waiting");
-    // In Phase 0 (sequential), this shouldn't happen
+    log("warn", "Merge lock held by another process — requeueing");
+    // Return to in_progress (in_merge_queue -> in_progress is valid),
+    // then requeue for retry
     updateTaskStatus(db, task.id, "in_progress");
+    handleWorkerFailure(db, task, "Merge lock held by another process", log);
     return;
   }
 
@@ -830,11 +858,10 @@ async function processTask(
       log("info", `Task ${task.title} merged successfully`);
     } else {
       log("warn", `Merge failed (${mergeResult.reason}): ${mergeResult.details.slice(0, 300)}`);
-      // Return to in_progress for retry
+      // Return to in_progress, then requeue through handleWorkerFailure
+      // (in_merge_queue -> in_progress is valid)
       updateTaskStatus(db, task.id, "in_progress");
-      updateTaskMetrics(db, task.id, {
-        error_summary: `Merge ${mergeResult.reason}: ${mergeResult.details.slice(0, 500)}`,
-      });
+      handleWorkerFailure(db, task, `Merge ${mergeResult.reason}: ${mergeResult.details.slice(0, 500)}`, log);
     }
   } finally {
     release();
@@ -884,6 +911,19 @@ function buildEscalationHint(attempt: number, errorDetails: string): string {
         "Previous error:",
         errorDetails,
       ].join("\n");
+    case 5:
+      // Retry 5: last resort — suggest minimal viable change
+      return [
+        "ESCALATION: Four previous attempts failed. This is the final attempt.",
+        "Implement the ABSOLUTE MINIMUM change that satisfies the acceptance criteria.",
+        "- Do not refactor, optimize, or improve anything beyond what is strictly required",
+        "- If the task has multiple acceptance criteria, prioritize correctness of the first one",
+        "- If you are stuck on tests, write a simpler implementation that passes",
+        "- If a dependency is causing issues, work around it",
+        "",
+        "Previous error:",
+        errorDetails,
+      ].join("\n");
     default:
       return errorDetails;
   }
@@ -898,6 +938,13 @@ function handleWorkerFailure(
 ): void {
   const updatedTask = getTask(db, task.id)!;
   const attempt = updatedTask.attempt_count;
+
+  // Ensure task is in in_progress before transitioning to failed.
+  // This handles cases where we're called from review rejection (in_review state)
+  // or other non-in_progress states.
+  if (updatedTask.status === "in_review") {
+    updateTaskStatus(db, task.id, "in_progress");
+  }
 
   if (attempt >= task.max_attempts) {
     // Graceful degradation (spec §6.5): skip nice_to_have tasks instead of failing

@@ -9,6 +9,7 @@ import {
   updateTaskMetrics,
   getReadyTasks,
   promotePendingToReady,
+  completeParentsWithAllChildrenDone,
   getTaskChildren,
   getTaskProgress,
   addTaskLog,
@@ -188,6 +189,21 @@ describe("getReadyTasks", () => {
     expect(ready[0].id).toBe(t2.id);
   });
 
+  it("includes tasks whose dependencies are skipped", () => {
+    const t1 = createTask(db, { title: "T1" });
+    const t2 = createTask(db, { title: "T2" });
+    updateTaskStatus(db, t1.id, "ready");
+    updateTaskStatus(db, t2.id, "ready");
+    insertDependency(db, t2.id, t1.id);
+
+    // Skip t1 (nice_to_have task that exhausted retries)
+    updateTaskStatus(db, t1.id, "skipped");
+
+    const ready = getReadyTasks(db);
+    expect(ready).toHaveLength(1);
+    expect(ready[0].id).toBe(t2.id);
+  });
+
   it("orders by priority then creation time", () => {
     const t1 = createTask(db, { title: "T1", priority: "nice_to_have" });
     const t2 = createTask(db, { title: "T2", priority: "critical" });
@@ -209,6 +225,22 @@ describe("promotePendingToReady", () => {
     expect(promoted).toBe(2);
   });
 
+  it("promotes pending tasks whose dependencies are skipped", () => {
+    const t1 = createTask(db, { title: "T1" });
+    const t2 = createTask(db, { title: "T2" });
+    insertDependency(db, t2.id, t1.id);
+
+    // Promote t1 to ready, then skip it
+    promotePendingToReady(db); // t1 -> ready (t2 stays pending due to dep)
+    updateTaskStatus(db, t1.id, "skipped"); // ready -> skipped
+
+    // t2 should now be promotable since its dependency is skipped
+    const promoted = promotePendingToReady(db);
+    expect(promoted).toBe(1);
+    const t2After = getTask(db, t2.id)!;
+    expect(t2After.status).toBe("ready");
+  });
+
   it("does not promote pending tasks with unsatisfied dependencies", () => {
     const t1 = createTask(db, { title: "T1" });
     const t2 = createTask(db, { title: "T2" });
@@ -217,6 +249,77 @@ describe("promotePendingToReady", () => {
     expect(promoted).toBe(1); // only t1
     const t2After = getTask(db, t2.id)!;
     expect(t2After.status).toBe("pending");
+  });
+});
+
+describe("completeParentsWithAllChildrenDone", () => {
+  it("marks blocked parent as done when all children are done", () => {
+    const parent = createTask(db, { title: "Parent" });
+    const child1 = createTask(db, { title: "Child 1", parent_id: parent.id });
+    const child2 = createTask(db, { title: "Child 2", parent_id: parent.id });
+
+    // Block parent (simulates auto-decomposition)
+    updateTaskStatus(db, parent.id, "ready");
+    updateTaskStatus(db, parent.id, "in_progress");
+    updateTaskStatus(db, parent.id, "blocked");
+
+    // Complete children
+    updateTaskStatus(db, child1.id, "ready");
+    updateTaskStatus(db, child1.id, "in_progress");
+    updateTaskStatus(db, child1.id, "in_review");
+    updateTaskStatus(db, child1.id, "in_merge_queue");
+    updateTaskStatus(db, child1.id, "done");
+
+    updateTaskStatus(db, child2.id, "ready");
+    updateTaskStatus(db, child2.id, "in_progress");
+    updateTaskStatus(db, child2.id, "in_review");
+    updateTaskStatus(db, child2.id, "in_merge_queue");
+    updateTaskStatus(db, child2.id, "done");
+
+    const completed = completeParentsWithAllChildrenDone(db);
+    expect(completed).toBe(1);
+    expect(getTask(db, parent.id)!.status).toBe("done");
+  });
+
+  it("does not complete parent when children are still in progress", () => {
+    const parent = createTask(db, { title: "Parent" });
+    const child = createTask(db, { title: "Child", parent_id: parent.id });
+
+    updateTaskStatus(db, parent.id, "ready");
+    updateTaskStatus(db, parent.id, "in_progress");
+    updateTaskStatus(db, parent.id, "blocked");
+
+    updateTaskStatus(db, child.id, "ready");
+    updateTaskStatus(db, child.id, "in_progress");
+
+    const completed = completeParentsWithAllChildrenDone(db);
+    expect(completed).toBe(0);
+    expect(getTask(db, parent.id)!.status).toBe("blocked");
+  });
+
+  it("completes parent when children are mix of done and skipped", () => {
+    const parent = createTask(db, { title: "Parent" });
+    const child1 = createTask(db, { title: "Child 1", parent_id: parent.id });
+    const child2 = createTask(db, { title: "Child 2", parent_id: parent.id });
+
+    updateTaskStatus(db, parent.id, "ready");
+    updateTaskStatus(db, parent.id, "in_progress");
+    updateTaskStatus(db, parent.id, "blocked");
+
+    // Done
+    updateTaskStatus(db, child1.id, "ready");
+    updateTaskStatus(db, child1.id, "in_progress");
+    updateTaskStatus(db, child1.id, "in_review");
+    updateTaskStatus(db, child1.id, "in_merge_queue");
+    updateTaskStatus(db, child1.id, "done");
+
+    // Skipped
+    updateTaskStatus(db, child2.id, "ready");
+    updateTaskStatus(db, child2.id, "skipped");
+
+    const completed = completeParentsWithAllChildrenDone(db);
+    expect(completed).toBe(1);
+    expect(getTask(db, parent.id)!.status).toBe("done");
   });
 });
 

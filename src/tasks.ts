@@ -138,7 +138,7 @@ export function getReadyTasks(db: Database.Database): Task[] {
        AND NOT EXISTS (
          SELECT 1 FROM task_dependencies d
          JOIN tasks dep ON dep.id = d.depends_on_id
-         WHERE d.task_id = t.id AND dep.status != 'done'
+         WHERE d.task_id = t.id AND dep.status NOT IN ('done', 'skipped')
        )
      ORDER BY
        CASE t.priority
@@ -153,14 +153,33 @@ export function getReadyTasks(db: Database.Database): Task[] {
 }
 
 export function promotePendingToReady(db: Database.Database): number {
-  // Move pending tasks to ready when all their dependencies are done
+  // Move pending tasks to ready when all their dependencies are done or skipped
   const result = db.prepare(
     `UPDATE tasks SET status = 'ready', updated_at = CURRENT_TIMESTAMP
      WHERE status = 'pending'
        AND NOT EXISTS (
          SELECT 1 FROM task_dependencies d
          JOIN tasks dep ON dep.id = d.depends_on_id
-         WHERE d.task_id = tasks.id AND dep.status != 'done'
+         WHERE d.task_id = tasks.id AND dep.status NOT IN ('done', 'skipped')
+       )`,
+  ).run();
+  return result.changes;
+}
+
+/**
+ * Complete blocked parent tasks whose children are all done/skipped.
+ * Called after promotePendingToReady to handle auto-decomposed tasks.
+ * Uses direct DB update because the parent has no work of its own —
+ * it was decomposed into children and is just a grouping node.
+ */
+export function completeParentsWithAllChildrenDone(db: Database.Database): number {
+  const result = db.prepare(
+    `UPDATE tasks SET status = 'done', updated_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP
+     WHERE status = 'blocked'
+       AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id)
+       AND NOT EXISTS (
+         SELECT 1 FROM tasks c
+         WHERE c.parent_id = tasks.id AND c.status NOT IN ('done', 'skipped')
        )`,
   ).run();
   return result.changes;

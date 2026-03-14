@@ -70,18 +70,30 @@ export async function gracefulShutdown(
   }
 }
 
-/** Install signal handlers for graceful shutdown. */
+let _shutdownInstalled = false;
+let _shutdownDb: Database.Database | null = null;
+
+/** Install signal handlers for graceful shutdown. Idempotent — only installs once. */
 export function installShutdownHandlers(
   db: Database.Database,
   timeoutMs: number = 30_000,
 ): void {
+  // Update the DB reference (may change across rotations)
+  _shutdownDb = db;
+
+  // Only install handlers once to avoid EventEmitter listener leak
+  if (_shutdownInstalled) return;
+  _shutdownInstalled = true;
+
   let shuttingDown = false;
 
   const handler = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`\n[shutdown] Received ${signal}, shutting down gracefully...`);
-    await gracefulShutdown(db, timeoutMs);
+    if (_shutdownDb) {
+      await gracefulShutdown(_shutdownDb, timeoutMs);
+    }
     process.exit(0);
   };
 
