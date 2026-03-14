@@ -39,6 +39,8 @@ import { trackWorker, installShutdownHandlers } from "./shutdown.js";
 import { resolveModel } from "./model-router.js";
 import { detectAnomalies } from "./anomaly.js";
 import { spawnWatchdog } from "./watchdog.js";
+import { spawnObserver } from "./self-improvement.js";
+import { createExperiment } from "./experiments.js";
 import { decompose } from "./planner.js";
 import { insertDependency, checkHierarchyDepth } from "./dependencies.js";
 import fs from "fs";
@@ -80,6 +82,8 @@ export interface OrchestratorConfig {
   watchdogInterval?: number;
   /** Emit progress checkpoint every N tasks. Default: 10. 0 disables. Spec §8.3. */
   checkpointInterval?: number;
+  /** Run self-improvement analysis after all tasks complete. Default: true. Spec §10. */
+  selfImprovement?: boolean;
 }
 
 const DEFAULT_CONFIG = {
@@ -97,6 +101,7 @@ const DEFAULT_CONFIG = {
   maxTokensBeforeRotation: 500_000,
   watchdogInterval: 10,
   checkpointInterval: 10,
+  selfImprovement: true,
 };
 
 export type LogLevel = "info" | "warn" | "error";
@@ -495,13 +500,49 @@ export async function runOrchestrator(
 
   // Determine why we exited
   const finalProgress = getTaskProgress(db);
-  if (finalProgress.total === finalProgress.done + finalProgress.skipped) {
-    return "all_done";
+  const exitReason: OrchestratorExitReason =
+    finalProgress.total === finalProgress.done + finalProgress.skipped
+      ? "all_done"
+      : hasIncompleteTasksWithNoneReady(db)
+        ? "deadlock"
+        : "no_ready_tasks";
+
+  // Run self-improvement analysis after completion (spec §10, Phase 3c)
+  if (cfg.selfImprovement && exitReason === "all_done" && finalProgress.total >= 5) {
+    log("info", "Running self-improvement analysis...");
+    try {
+      const observerResult = await spawnObserver(db, {
+        cwd: cfg.repoPath,
+        model: cfg.model,
+      });
+
+      if (observerResult.success && observerResult.output) {
+        const output = observerResult.output;
+        log("info", `[self-improvement] ${output.summary}`);
+
+        for (const obs of output.observations) {
+          log("info", `[self-improvement] Observation (${obs.severity}): ${obs.pattern}`);
+        }
+
+        // Create experiments from hypotheses
+        for (const hyp of output.hypotheses) {
+          const exp = createExperiment(db, {
+            observation: output.observations[hyp.observation_index]?.pattern ?? "Unknown",
+            hypothesis: hyp.hypothesis,
+            prediction: hyp.prediction,
+            change_description: hyp.change_description,
+          });
+          log("info", `[self-improvement] Created experiment #${exp.id}: ${hyp.hypothesis.slice(0, 100)}`);
+        }
+      } else if (observerResult.raw_result) {
+        log("warn", `[self-improvement] ${observerResult.raw_result}`);
+      }
+    } catch (err: any) {
+      log("warn", `[self-improvement] Failed to run: ${err.message}`);
+    }
   }
-  if (hasIncompleteTasksWithNoneReady(db)) {
-    return "deadlock";
-  }
-  return "no_ready_tasks";
+
+  return exitReason;
 }
 
 /** Estimate the number of files in a task's scope. */

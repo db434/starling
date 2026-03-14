@@ -170,3 +170,16 @@ export type {
   BaselineMetrics,
   ComparisonResult,
 } from "./experiments.js";
+export {
+  spawnObserver,
+  buildObservationContext,
+  buildObservationPrompt,
+  OBSERVATION_OUTPUT_SCHEMA,
+} from "./self-improvement.js";
+export type {
+  ObservationOutput,
+  ObservationResult,
+  ObserverConfig,
+  Observation,
+  Hypothesis,
+} from "./self-improvement.js";
