@@ -275,6 +275,8 @@ export async function runOrchestrator(
   let rateLimited = false;
   let tasksProcessed = 0;
   let totalTokens = 0;
+  let rateLimitRetries = 0;
+  const MAX_RATE_LIMIT_RETRIES = 3;
   const orchestratorStartTime = Date.now();
 
   // 4. Main loop
@@ -317,15 +319,24 @@ export async function runOrchestrator(
 
       try {
         await processTask(db, task, cfg, log, knownFlaky);
+        rateLimitRetries = 0; // Reset on success
       } catch (err: any) {
         const msg = err.message ?? String(err);
         if (isRateLimitError(msg)) {
-          log("error", `Rate limited: ${msg}`);
-          log("error", "Stopping orchestrator — retry after rate limit resets.");
+          rateLimitRetries++;
+          if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
+            log("error", `Rate limited ${rateLimitRetries} times — stopping orchestrator.`);
+            updateTaskStatus(db, task.id, "ready");
+            callbacks?.onTaskFail?.(task, msg);
+            rateLimited = true;
+            break;
+          }
+          // Exponential backoff (spec §6.4): 30s, 60s, 120s
+          const backoffMs = 30_000 * Math.pow(2, rateLimitRetries - 1);
+          log("warn", `Rate limited (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES}). Backing off ${backoffMs / 1000}s...`);
           updateTaskStatus(db, task.id, "ready");
-          callbacks?.onTaskFail?.(task, msg);
-          rateLimited = true;
-          break;
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue; // Retry the loop iteration
         }
         log("error", `Unexpected error processing task ${task.id}: ${msg}`);
         updateTaskStatus(db, task.id, "failed");
@@ -352,11 +363,13 @@ export async function runOrchestrator(
         if (result.status === "rejected") {
           const msg = result.reason?.message ?? String(result.reason);
           if (isRateLimitError(msg)) {
-            log("error", `Rate limited: ${msg}`);
-            log("error", "Stopping orchestrator — retry after rate limit resets.");
+            rateLimitRetries++;
+            log("warn", `Rate limited on task ${task.id} (attempt ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES})`);
             updateTaskStatus(db, task.id, "ready");
             callbacks?.onTaskFail?.(task, msg);
-            rateLimited = true;
+            if (rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
+              rateLimited = true;
+            }
           } else {
             log("error", `Unexpected error processing task ${task.id}: ${msg}`);
             updateTaskStatus(db, task.id, "failed");
@@ -365,6 +378,13 @@ export async function runOrchestrator(
           }
         }
       }
+    }
+
+    // Backoff after parallel rate limit hit
+    if (rateLimitRetries > 0 && !rateLimited) {
+      const backoffMs = 30_000 * Math.pow(2, rateLimitRetries - 1);
+      log("warn", `Rate limit hit during parallel batch. Backing off ${backoffMs / 1000}s...`);
+      await new Promise((r) => setTimeout(r, backoffMs));
     }
 
     // Track tasks processed this session
