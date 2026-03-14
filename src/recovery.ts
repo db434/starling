@@ -11,7 +11,7 @@
  *    - If no: mark as failed
  * 3. For in_merge_queue tasks: check if branch was merged to main
  *    - If yes: mark as done
- *    - If no: return to in_review for retry
+ *    - If no: return to in_progress for full reprocessing
  * 4. Clean up orphaned worktrees
  */
 import { execFile } from "child_process";
@@ -149,8 +149,7 @@ export async function recoverStalledTasks(
             updateTaskStatus(db, task.id, "done");
             result.recovered++;
           } else {
-            // Merge didn't complete — return to in_review
-            // in_merge_queue -> in_progress is a valid transition
+            // Merge didn't complete — return to in_progress for full reprocessing
             updateTaskStatus(db, task.id, "in_progress");
             if (task.worktree_path) {
               activeWorktreePaths.add(task.worktree_path);

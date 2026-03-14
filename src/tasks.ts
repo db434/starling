@@ -74,6 +74,17 @@ export function incrementAttempt(db: Database.Database, id: string): Task {
   return getTask(db, id)!;
 }
 
+const METRICS_COLUMNS = new Set([
+  "tokens_used",
+  "cost_usd",
+  "duration_ms",
+  "error_summary",
+  "worktree_path",
+  "branch_name",
+  "commit_sha",
+  "assignee_agent_id",
+]);
+
 export function updateTaskMetrics(
   db: Database.Database,
   id: string,
@@ -93,6 +104,9 @@ export function updateTaskMetrics(
 
   for (const [key, value] of Object.entries(metrics)) {
     if (value !== undefined) {
+      if (!METRICS_COLUMNS.has(key)) {
+        throw new Error(`Invalid metrics column: ${key}`);
+      }
       sets.push(`${key} = ?`);
       values.push(value);
     }

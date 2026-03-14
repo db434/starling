@@ -10,6 +10,7 @@ import type {
   HookCallbackMatcher,
   Options,
 } from "@anthropic-ai/claude-agent-sdk";
+import path from "path";
 import type { TaskContext } from "./context-builder.js";
 
 /** Structured output schema for worker results. */
@@ -224,11 +225,14 @@ function buildScopeEnforcementHook(
         const toolInput = (input as any).tool_input as Record<string, unknown>;
         const filePath = (toolInput.file_path ?? toolInput.path ?? "") as string;
 
-        // Check if the file path falls within any allowed path
+        // Normalize and check if the file path falls within any allowed path
+        const normalizedFile = path.normalize(filePath);
         const isAllowed = allowedPaths.some((allowed) => {
-          // Normalize: treat "src/auth/" as a prefix
-          const prefix = allowed.endsWith("/") ? allowed : allowed + "/";
-          return filePath.startsWith(prefix) || filePath === allowed || filePath.endsWith("/" + allowed);
+          const normalizedAllowed = path.normalize(allowed);
+          if (normalizedFile === normalizedAllowed) return true;
+          const relative = path.relative(normalizedAllowed, normalizedFile);
+          // If relative path doesn't start with '..', the file is within the allowed dir
+          return relative.length > 0 && !relative.startsWith("..");
         });
 
         if (!isAllowed) {
