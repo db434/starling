@@ -319,6 +319,8 @@ export async function runOrchestrator(
       : readyTasks;
     const batch = independentTasks.slice(0, cfg.maxConcurrency);
 
+    let batchCompleted = 0;
+
     if (batch.length === 1) {
       // Sequential path — same as before
       const task = batch[0];
@@ -328,6 +330,7 @@ export async function runOrchestrator(
       try {
         await processTask(db, task, cfg, log, knownFlaky);
         rateLimitRetries = 0; // Reset on success
+        batchCompleted++;
       } catch (err: any) {
         const msg = err.message ?? String(err);
         // Re-read task to get current state after processTask may have changed it
@@ -380,7 +383,9 @@ export async function runOrchestrator(
         const result = results[i];
         const task = batch[i];
 
-        if (result.status === "rejected") {
+        if (result.status === "fulfilled") {
+          batchCompleted++;
+        } else if (result.status === "rejected") {
           const msg = result.reason?.message ?? String(result.reason);
           const currentTask = getTask(db, task.id);
           const currentStatus = currentTask?.status ?? "in_progress";
@@ -418,8 +423,8 @@ export async function runOrchestrator(
       await new Promise((r) => setTimeout(r, backoffMs));
     }
 
-    // Track tasks processed this session
-    tasksProcessed += batch.length;
+    // Track tasks that actually completed processing (not rate-limited or crashed)
+    tasksProcessed += batchCompleted;
 
     // Promote any newly eligible tasks and complete parent tasks
     promotePendingToReady(db);
