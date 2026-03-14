@@ -16,6 +16,7 @@ import { runOrchestrator } from "./orchestrator.js";
 import { decompose } from "./planner.js";
 import { initClaudeMd } from "./claudemd.js";
 import { computeRunMetrics, getTaskMetrics, formatMetricsReport } from "./metrics.js";
+import { startWatch } from "./watch.js";
 import type { CreateTaskInput, Task } from "./types.js";
 
 interface TaskFileEntry {
@@ -37,6 +38,7 @@ Commands:
   conductor plan <repo-path> --goal <description> [options]
   conductor status <repo-path> [--db <path>] [--verbose]
   conductor metrics <repo-path> [--db <path>]
+  conductor watch <repo-path> [--db <path>] [--interval <seconds>]
   conductor init <repo-path> [--force]
 
 Run Options:
@@ -50,9 +52,11 @@ Run Options:
   --no-scope           Don't enforce scope constraints
   --no-review          Skip LLM review before merge
   --concurrency <n>    Max parallel workers (default: 1)
+  --detect-flaky       Run flaky test detection during baseline (slower startup)
 
 Plan Options:
   --goal <description> High-level goal to decompose (required)
+  --context <text>     Additional context for the planner
   --output <file>      Output file for generated tasks (default: stdout)
   --model <model>      Planner model (default: claude-opus-4-6)
   --budget <usd>       Max budget for planning (default: 2.0)
@@ -73,6 +77,7 @@ function parseArgs(argv: string[]): {
   enforceScope: boolean;
   runReview: boolean;
   concurrency: number;
+  detectFlaky: boolean;
 } {
   const args = argv.slice(2);
 
@@ -96,6 +101,7 @@ function parseArgs(argv: string[]): {
   let enforceScope = true;
   let runReview = true;
   let concurrency = 1;
+  let detectFlaky = false;
 
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
@@ -129,6 +135,9 @@ function parseArgs(argv: string[]): {
       case "--concurrency":
         concurrency = parseInt(args[++i], 10);
         break;
+      case "--detect-flaky":
+        detectFlaky = true;
+        break;
       default:
         console.error(`Unknown option: ${args[i]}`);
         usage();
@@ -158,6 +167,7 @@ function parseArgs(argv: string[]): {
     enforceScope,
     runReview,
     concurrency,
+    detectFlaky,
   };
 }
 
@@ -223,6 +233,7 @@ async function runPlan(argv: string[]): Promise<void> {
 
   const repoPath = path.resolve(args[1]);
   let goal = "";
+  let context = "";
   let outputFile = "";
   let model = "claude-opus-4-6";
   let budget = 2.0;
@@ -231,6 +242,7 @@ async function runPlan(argv: string[]): Promise<void> {
   for (let i = 2; i < args.length; i++) {
     switch (args[i]) {
       case "--goal": goal = args[++i]; break;
+      case "--context": context = args[++i]; break;
       case "--output": outputFile = args[++i]; break;
       case "--model": model = args[++i]; break;
       case "--budget": budget = parseFloat(args[++i]); break;
@@ -257,7 +269,7 @@ async function runPlan(argv: string[]): Promise<void> {
   console.log(`[conductor] Budget: $${budget}`);
   console.log();
 
-  const result = await decompose(goal, { cwd: repoPath, model, maxBudgetUsd: budget });
+  const result = await decompose(goal, { cwd: repoPath, model, maxBudgetUsd: budget }, context || undefined);
 
   if (!result.success) {
     console.error(`[conductor] Planning failed: ${result.raw_result?.slice(0, 500) ?? "unknown error"}`);
@@ -317,6 +329,7 @@ async function runCommand(
     enforceScope?: boolean;
     runReview?: boolean;
     concurrency?: number;
+    detectFlaky?: boolean;
   },
 ): Promise<void> {
   const dbPath = overrides.dbPath ?? path.join(repoPath, ".conductor", "conductor.db");
@@ -384,6 +397,7 @@ async function runCommand(
     enforceScope: overrides.enforceScope ?? true,
     runReview: overrides.runReview ?? true,
     maxConcurrency: overrides.concurrency ?? 1,
+    detectFlaky: overrides.detectFlaky ?? false,
   });
   const totalDuration = Date.now() - startTime;
 
@@ -518,6 +532,43 @@ function runMetricsCommand(argv: string[]): void {
   db.close();
 }
 
+function runWatch(argv: string[]): void {
+  const args = argv.slice(2);
+  if (args.length < 2) {
+    console.error("Error: <repo-path> is required");
+    usage();
+  }
+
+  const repoPath = path.resolve(args[1]);
+  let dbPath = "";
+  let interval = 2;
+
+  for (let i = 2; i < args.length; i++) {
+    switch (args[i]) {
+      case "--db": dbPath = args[++i]; break;
+      case "--interval": interval = parseFloat(args[++i]); break;
+    }
+  }
+
+  if (!dbPath) {
+    dbPath = path.join(repoPath, ".conductor", "conductor.db");
+  }
+
+  if (!fs.existsSync(dbPath)) {
+    console.error(`No conductor database found at ${dbPath}`);
+    console.error("Run 'conductor run' first, then watch in another terminal.");
+    process.exit(1);
+  }
+
+  const stop = startWatch(dbPath, interval * 1000);
+
+  // Stop on Ctrl+C
+  process.on("SIGINT", () => {
+    stop();
+    process.exit(0);
+  });
+}
+
 function runInit(argv: string[]): void {
   const args = argv.slice(2);
   if (args.length < 2) {
@@ -559,6 +610,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "watch") {
+    runWatch(process.argv);
+    return;
+  }
+
   if (command === "init") {
     runInit(process.argv);
     return;
@@ -589,6 +645,7 @@ async function main(): Promise<void> {
     enforceScope: opts.enforceScope,
     runReview: opts.runReview,
     concurrency: opts.concurrency,
+    detectFlaky: opts.detectFlaky,
   });
 }
 

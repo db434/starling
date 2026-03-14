@@ -103,3 +103,4 @@ export {
   formatMetricsReport,
 } from "./metrics.js";
 export type { RunMetrics, TaskMetrics } from "./metrics.js";
+export { startWatch, renderSnapshot } from "./watch.js";
